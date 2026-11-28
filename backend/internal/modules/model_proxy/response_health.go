@@ -20,6 +20,7 @@ type healthResponseBody struct {
 	failed                 bool
 	modelMissing           bool
 	credentialError        bool
+	capabilityUnsupported  bool
 	requestErrorKind       string
 	retryableStreamFailure bool
 	statusCode             int
@@ -127,7 +128,7 @@ func (b *healthResponseBody) inspectError(raw []byte) {
 	// Decode JSON string escapes before classification. Only an actual error
 	// object is examined; prompt text and successful message content never enter.
 	var decoded any
-	policyCode, accessCode := false, false
+	policyCode, accessCode, temporaryCode := false, false, false
 	if json.Unmarshal(raw, &decoded) == nil {
 		var messages func(any)
 		messages = func(value any) {
@@ -138,6 +139,8 @@ func (b *healthResponseBody) inspectError(raw []byte) {
 				for _, key := range []string{"code", "type", "reason"} {
 					if code, ok := v[key].(string); ok {
 						switch strings.ToLower(strings.TrimSpace(code)) {
+						case "rate_limit_error", "too_many_requests", "insufficient_quota", "overloaded_error":
+							temporaryCode = true
 						case "smart_route_stream_commit_failure", "upstream_stream_incomplete":
 							b.retryableStreamFailure = true
 						case "content_policy_violation", "content_policy_rejection", "content_policy", "content_filter", "content_filter_error", "content_moderation", "content_moderation_error":
@@ -165,6 +168,17 @@ func (b *healthResponseBody) inspectError(raw []byte) {
 	}
 	if accessCode {
 		b.retryableStreamFailure = false
+	}
+	// Match only explicit feature errors in an actual error object. Unsupported
+	// parameters, account access, quota and generic provider failures are not
+	// evidence that another provider's native capability is required.
+	if !accessCode && !policyCode && !temporaryCode && b.requestErrorKind == "" {
+		for _, marker := range []string{"unsupported server tool", "server tool is not supported", "code execution is not supported", "web search is not supported", "pdf input is not supported", "json schema is not supported", `"unsupported_server_tool"`, `"unsupported_capability"`} {
+			if strings.Contains(text, marker) {
+				b.capabilityUnsupported = true
+				break
+			}
+		}
 	}
 	for _, marker := range []string{"model_not_found", "unknown_model", "unsupported_model", "model_not_supported", "model does not exist", "model not found", "model is not supported", "模型不存在", "不支持该模型"} {
 		if strings.Contains(text, marker) {

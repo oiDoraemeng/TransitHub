@@ -690,6 +690,10 @@ var groupDispatchSelectQuery = strings.NewReplacer(
 ).Replace(groupRouteSelectQuery)
 
 func (r *Repository) ListGroupRoutes(ctx context.Context, groupID string, enabledOnly bool, modelID string) ([]Route, error) {
+	return r.listGroupRoutes(ctx, groupID, enabledOnly, modelID, false)
+}
+
+func (r *Repository) listGroupRoutes(ctx context.Context, groupID string, enabledOnly bool, modelID string, includePaused bool) ([]Route, error) {
 	query := groupRouteSelectQuery
 	if enabledOnly && strings.TrimSpace(modelID) != "" {
 		// Routing reads omit presentation joins and administration counters.
@@ -697,7 +701,10 @@ func (r *Repository) ListGroupRoutes(ctx context.Context, groupID string, enable
 	}
 	args := []any{groupID}
 	if enabledOnly {
-		query += ` AND r.enabled=true AND gm.scheduling_paused=false`
+		query += ` AND r.enabled=true`
+		if !includePaused {
+			query += ` AND gm.scheduling_paused=false`
+		}
 	}
 	if strings.TrimSpace(modelID) != "" {
 		query += ` AND (

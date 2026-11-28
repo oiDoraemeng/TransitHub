@@ -106,7 +106,7 @@ func TestDedicatedCapabilityMembersCoverWholeRequest(t *testing.T) {
 func TestRequestPolicyPairsOrdinaryAndMappedMembers(t *testing.T) {
 	routes := []Route{
 		{ID: "ordinary", RequestMatchMode: KeywordMatchModeSkipOnMatch, RequestMatchCapabilities: []string{"pdf", "code_execution"}},
-		{ID: "mapped", RequestMatchMode: KeywordMatchModeRequireMatch, RequestMatchCapabilities: []string{"pdf", "code_execution"}, KeywordMatchMode: KeywordMatchModeRequireMatch},
+		{ID: "mapped", RequestMatchMode: KeywordMatchModeRequireMatch, RequestMatchCapabilities: []string{"pdf", "code_execution"}, KeywordMatchMode: KeywordMatchModeDisabled},
 	}
 	for _, tc := range []struct {
 		facts requestCapabilities
@@ -229,13 +229,13 @@ func TestCapabilitySmartGroupDispatchAndFailureDoNotFallBackToOrdinary(t *testin
 	if err := repo.ReplaceRouteModels(ctx, mapped.ID, []Model{{ID: "gpt-5.4", Object: "model"}}); err != nil {
 		t.Fatal(err)
 	}
-	skip, required, caps := KeywordMatchModeSkipOnMatch, KeywordMatchModeRequireMatch, []string{"pdf", "code_execution"}
+	skip, required, keywordDisabled, caps := KeywordMatchModeSkipOnMatch, KeywordMatchModeRequireMatch, KeywordMatchModeDisabled, []string{"pdf", "code_execution"}
 	enabled := true
 	mapping := map[string]string{"model": "gpt-5.4"}
 	if err := svc.UpdateMemberPolicy(ctx, "user", "capability-group", ordinary.ID, UpdateMemberPolicyRequest{RequestMatchMode: &skip, RequestMatchCapabilities: &caps}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.UpdateMemberPolicy(ctx, "user", "capability-group", mapped.ID, UpdateMemberPolicyRequest{RequestMatchMode: &required, RequestMatchCapabilities: &caps, ModelMappingEnabled: &enabled, ModelMapping: &mapping, KeywordMatchMode: &required}); err != nil {
+	if err := svc.UpdateMemberPolicy(ctx, "user", "capability-group", mapped.ID, UpdateMemberPolicyRequest{RequestMatchMode: &required, RequestMatchCapabilities: &caps, ModelMappingEnabled: &enabled, ModelMapping: &mapping, KeywordMatchMode: &keywordDisabled}); err != nil {
 		t.Fatal(err)
 	}
 	group, err := repo.GetSmartGroup(ctx, "capability-group")

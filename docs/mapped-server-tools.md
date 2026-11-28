@@ -44,12 +44,27 @@ OpenAI Code Interpreter requests retain their existing log output behavior.
 
 ## Native capability backup
 
-An explicitly configured native member may use `match_or_fallback` with selected
-capabilities. It is eligible on a keyword or covered capability match, and runs
-after eligible ordinary/mapped pools when there is no keyword match. Ordinary
-text without a keyword does not become eligible solely through this policy.
-Existing members are not automatically changed; both request policy and
-scheduler enforce the backup's role. Mixed capabilities must all be covered.
+Follow [the Kiro routing policy](kiro-routing-policy.md). Keywords select their
+configured enterprise member. Unmatched requests use ordinary members first.
+If an ordinary member cannot complete a requested server tool, try mapping;
+only if that mapping attempt also fails may the same request reach enterprise
+without a keyword. A plain ordinary timeout or authentication failure does not
+grant this exception, even if mapping subsequently fails.
+
+Reserved server tools returned as client calls, missing results for an attempted
+server call, and explicit unsupported-tool errors confirm ordinary tool
+incompatibility. Client-defined functions and optional unused tools do not.
+Ordinary Messages JSON/SSE responses are inspected before forwarding, bounded
+by eight concurrent inspections and 8 MiB per response. Valid bytes and native
+tool errors are preserved; no local execution or fabricated results are added.
+A paused/full mapping that was never attempted cannot authorize enterprise.
+Opaque native state remains subject to protocol checks and does not itself
+bypass keywords.
+
+The per-request `native_backup_gate` log records `ordinary_needs_tool`,
+`mapping_attempted`, `native_allowed` and the pending mapping count. Nothing is
+cached as eligibility for later requests. Explicit keyword policies continue
+to apply to capability members.
 
 ## Verification and current provider limits (2026-11-28)
 

@@ -147,7 +147,7 @@ func TestNativeCapabilityBackupOnlyAfterMapping(t *testing.T) {
 		{[]Route{native, mapped}, false, mapped.ID},
 		{[]Route{native}, true, native.ID},
 	} {
-		lease, route, _, err := limiter.acquireWithMappedFallback(context.Background(), tc.routes, "native-capability-backup", routeProbeSpec{ModelID: "model", Path: "/v1/messages"}, requestCapabilities{CodeExecution: true}, false, tc.failed, true)
+		lease, route, _, err := limiter.acquireWithMappedFallback(context.Background(), tc.routes, "native-capability-backup", routeProbeSpec{ModelID: "model", Path: "/v1/messages"}, requestCapabilities{CodeExecution: true}, false, tc.failed, fallbackSelectionPolicy{configured: true, nativeCapabilityReady: tc.failed})
 		if err != nil || route == nil || route.ID != tc.want {
 			t.Fatalf("route=%v err=%v", route, err)
 		}

@@ -106,7 +106,10 @@ func TestThinkingPolicyRequiresExplicitOptInAndPreservesOtherCapabilities(t *tes
 			}
 			facts := inspectRequestCapabilities(payload)
 			routes := filterRoutesByRequest(facts, []Route{route}, "alias")
-			routes = filterRoutesByKeywordsAndRequest("no keyword", []string{"special"}, routes, facts, "alias")
+			if got := filterRoutesByKeywordsAndRequest("no keyword", []string{"special"}, routes, facts, "alias"); len(got) != 0 {
+				t.Fatal("thinking bypassed the required keyword")
+			}
+			routes = filterRoutesByKeywordsAndRequest("special", []string{"special"}, routes, facts, "alias")
 			if (len(routes) == 1) != tc.mapped {
 				t.Fatalf("routes=%v facts=%+v", routes, facts)
 			}
@@ -472,8 +475,8 @@ func TestThinkingSmartGroupRepeatedRequestsUseMappingAndNativeModePreservesSigna
 	}
 	enabled, disabled, priority := true, false, 5
 	mapping := map[string]string{"model": "gpt-6-luna"}
-	required, caps := KeywordMatchModeRequireMatch, []string{"json_schema", "web_search"}
-	if err := svc.UpdateMemberPolicy(ctx, "user", "thinking-group", mapped.ID, UpdateMemberPolicyRequest{ModelMappingEnabled: &enabled, ModelMapping: &mapping, SimulateThinking: &enabled, Priority: &priority, RequestMatchMode: &required, RequestMatchCapabilities: &caps, KeywordMatchMode: &required}); err != nil {
+	required, keywordDisabled, caps := KeywordMatchModeRequireMatch, KeywordMatchModeDisabled, []string{"json_schema", "web_search"}
+	if err := svc.UpdateMemberPolicy(ctx, "user", "thinking-group", mapped.ID, UpdateMemberPolicyRequest{ModelMappingEnabled: &enabled, ModelMapping: &mapping, SimulateThinking: &enabled, Priority: &priority, RequestMatchMode: &required, RequestMatchCapabilities: &caps, KeywordMatchMode: &keywordDisabled}); err != nil {
 		t.Fatal(err)
 	}
 	group, err := repo.GetSmartGroup(ctx, "thinking-group")

@@ -3,9 +3,57 @@ package model_proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
+	"net/http"
 	"strings"
 )
+
+// Unmatched traffic can reach enterprise only inside the same request's tool
+// fallback: an ordinary member needed server tools, then mapping was attempted
+// and could not finish. An ordinary transport failure never grants this right.
+type nativeCapabilityGate struct {
+	pending                             map[string]bool // mapped candidates, including paused/full members
+	mapped                              map[string]bool
+	ordinary                            map[string]bool
+	ordinaryFirst                       bool
+	ordinaryNeedsTool, mappingAttempted bool
+	facts                               requestCapabilities
+}
+
+func newNativeCapabilityGate(routes []Route, facts requestCapabilities, model string) *nativeCapabilityGate {
+	gate := &nativeCapabilityGate{pending: map[string]bool{}, mapped: map[string]bool{}, ordinary: map[string]bool{}, facts: facts}
+	for _, route := range routes {
+		gate.ordinaryFirst = gate.ordinaryFirst || nativeCapabilityBackup(route, model)
+		if route.ModelMappingEnabled && strings.HasPrefix(routeTargetModel(route, model), "gpt-") {
+			gate.pending[route.ID] = true
+			gate.mapped[route.ID] = true
+		} else if !nativeCapabilityBackup(route, model) {
+			gate.ordinary[route.ID] = true
+		}
+	}
+	return gate
+}
+
+func (g *nativeCapabilityGate) observe(routeID string, err error) bool {
+	var missing *mappedToolUnavailableError
+	capabilityMissing := errors.As(err, &missing)
+	if g.mapped[routeID] && g.ordinaryNeedsTool {
+		g.mappingAttempted = true
+		delete(g.pending, routeID)
+	} else if g.ordinary[routeID] && capabilityMissing && (g.facts.WebSearch || g.facts.CodeExecution) {
+		g.ordinaryNeedsTool = true
+	}
+	return capabilityMissing
+}
+
+func (g *nativeCapabilityGate) ready() bool {
+	return g.ordinaryNeedsTool && g.mappingAttempted && len(g.pending) == 0
+}
+
+type fallbackSelectionPolicy struct {
+	configured, capabilityFailure, nativeCapabilityReady, ordinaryFirst bool
+}
 
 func mappedFallbackOnly(route Route, facts requestCapabilities, model string) bool {
 	if route.RequestMatchMode != RequestMatchModeMatchOrFallback || nativeCapabilityBackup(route, model) {
@@ -23,9 +71,14 @@ func nativeCapabilityBackup(route Route, model string) bool {
 // configured mapped backup before any other native backup. Each pool keeps the
 // atomic scheduler's priority, capacity and health checks. Before a failure,
 // fallback-only members cannot displace an eligible ordinary member of equal or
-// higher priority. Capability-matched mapped members remain primary candidates.
-func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route, requestID string, spec routeProbeSpec, facts requestCapabilities, keywordMatched, afterFailure bool, configured ...bool) (*Lease, *Route, string, error) {
-	fallbackConfigured := len(configured) > 0 && configured[0]
+// higher priority. Groups with a native capability backup additionally enforce
+// ordinary-first ordering, even when mapping matches a capability.
+func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route, requestID string, spec routeProbeSpec, facts requestCapabilities, keywordMatched, afterFailure bool, options ...fallbackSelectionPolicy) (*Lease, *Route, string, error) {
+	policy := fallbackSelectionPolicy{}
+	if len(options) > 0 {
+		policy = options[0]
+	}
+	fallbackConfigured := policy.configured
 	for _, route := range routes {
 		fallbackConfigured = fallbackConfigured || route.RequestMatchMode == RequestMatchModeMatchOrFallback
 	}
@@ -37,7 +90,17 @@ func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route,
 		lease, route, err := l.AcquireBest(ctx, routes, requestID, spec)
 		return lease, route, "priority", err
 	}
-	if keywordMatched {
+	if keywordMatched && !policy.capabilityFailure {
+		matched := make([]Route, 0, len(routes))
+		for _, route := range routes {
+			if route.KeywordMatchMode == KeywordMatchModeRequireMatch {
+				matched = append(matched, route)
+			}
+		}
+		if len(matched) > 0 {
+			lease, route, err := l.AcquireBest(ctx, matched, requestID, spec)
+			return lease, route, "keyword_match", err
+		}
 		if afterFailure {
 			native := make([]Route, 0, len(routes))
 			for _, route := range routes {
@@ -51,6 +114,22 @@ func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route,
 		}
 		lease, route, err := l.AcquireBest(ctx, routes, requestID, spec)
 		return lease, route, "priority", err
+	}
+	// Mapping supplements ordinary members; capability matches and a higher
+	// mapped priority must not preempt an eligible ordinary member.
+	if policy.ordinaryFirst && !keywordMatched {
+		var ordinary []Route
+		for _, route := range routes {
+			if !nativeCapabilityBackup(route, spec.ModelID) && !(route.ModelMappingEnabled && strings.HasPrefix(routeTargetModel(route, spec.ModelID), "gpt-")) {
+				ordinary = append(ordinary, route)
+			}
+		}
+		if len(ordinary) > 0 {
+			lease, route, err := l.AcquireBest(ctx, ordinary, requestID, spec)
+			if route != nil || err != nil && err != errRoutePaused && err != errModelPaused {
+				return lease, route, "primary", err
+			}
+		}
 	}
 	var mapped, primary, backups []Route
 	highestFallback := -1
@@ -77,7 +156,9 @@ func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route,
 	}
 	for _, route := range routes {
 		if nativeCapabilityBackup(route, spec.ModelID) {
-			backups = append(backups, route)
+			if policy.nativeCapabilityReady {
+				backups = append(backups, route)
+			}
 			continue
 		}
 		if route.RequestMatchMode == RequestMatchModeMatchOrFallback {
@@ -111,6 +192,14 @@ func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route,
 		}
 	}
 	return nil, nil, "unavailable", lastState
+}
+
+func explicitCapabilityFailure(response *http.Response) error {
+	if response != nil && responseHealth(response).capabilityUnsupported &&
+		(response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnprocessableEntity || response.StatusCode >= 200 && response.StatusCode < 300) {
+		return &mappedToolUnavailableError{"upstream explicitly does not support the requested capability"}
+	}
+	return nil
 }
 
 type memberSelectionDecision struct {

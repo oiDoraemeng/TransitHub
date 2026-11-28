@@ -362,6 +362,8 @@ func (s *Service) proxySmartGroup(w http.ResponseWriter, incoming *http.Request,
 			return
 		}
 	}
+	nativeGate := newNativeCapabilityGate(candidates, capabilities, modelID)
+	ordinaryTools := inspectOrdinaryServerTools(payload)
 	media.PDF = media.PDF || capabilities.PDF
 	mediaFiltered := filterMediaRoutes(candidates, media, incoming)
 	decisions = appendSelectionExclusions(decisions, candidates, mediaFiltered, func(Route) string { return "media_protocol_unsupported" })
@@ -398,6 +400,10 @@ func (s *Service) proxySmartGroup(w http.ResponseWriter, incoming *http.Request,
 	}
 	eligible := make([]Route, 0, len(candidates))
 	for _, candidate := range candidates {
+		if candidate.SchedulingPaused {
+			decisions = append(decisions, memberSelectionDecision{candidate.ID, "scheduling_paused"})
+			continue
+		}
 		// Compact is a non-streaming maintenance request. Search all enabled
 		// members supporting this model instead of applying inference policies.
 		if !compact && candidate.StreamOnly && !streaming {
@@ -437,12 +443,15 @@ func (s *Service) proxySmartGroup(w http.ResponseWriter, incoming *http.Request,
 	var lastErr error
 	rateLimited := false
 	startupDeadline := time.Now().Add(smartGroupStartupBudget)
+	capabilityFailure := false
 	for len(remaining) > 0 {
 		if time.Until(startupDeadline) <= 0 {
 			lastErr = errSmartGroupStartupBudget
 			break
 		}
-		lease, route, selectionStage, acquireErr := s.limiter.acquireWithMappedFallback(incoming.Context(), remaining, requestID, requestSpec, capabilities, len(keywordMatches) > 0, lastErr != nil, fallbackConfigured)
+		lease, route, selectionStage, acquireErr := s.limiter.acquireWithMappedFallback(incoming.Context(), remaining, requestID, requestSpec, capabilities, len(keywordMatches) > 0, lastErr != nil, fallbackSelectionPolicy{
+			configured: fallbackConfigured, capabilityFailure: capabilityFailure, nativeCapabilityReady: nativeGate.ready(), ordinaryFirst: nativeGate.ordinaryFirst,
+		})
 		if errors.Is(acquireErr, errModelPaused) {
 			if lastErr != nil {
 				break
@@ -505,6 +514,9 @@ func (s *Service) proxySmartGroup(w http.ResponseWriter, incoming *http.Request,
 			attempts++
 			started := time.Now()
 			response, _, err := s.performAttemptWithResponseHeaderTimeout(incoming, *route, replay.Open, route.ModelMapping, responseMapping, !streaming, responseHeaderTimeout)
+			if err == nil && nativeGate.ordinary[route.ID] && incoming.URL.Path == "/v1/messages" && nativeGate.ordinaryFirst {
+				err = ordinaryTools.check(response)
+			}
 			lastResponse, lastAttemptErr = response, err
 			s.observeSmartGroupLatency(incoming.Context(), *route, lease, requestSpec, time.Since(started), responseHeaderTimeout, response, err)
 			status := 0
@@ -515,6 +527,11 @@ func (s *Service) proxySmartGroup(w http.ResponseWriter, incoming *http.Request,
 			return response, err
 		})
 		if attemptErr != nil {
+			missingCapability := nativeGate.observe(route.ID, attemptErr)
+			capabilityFailure = capabilityFailure || missingCapability
+			if fallbackConfigured {
+				log.Printf("[model-proxy] native_backup_gate request_id=%s route_id=%s capability_failure=%t ordinary_needs_tool=%t mapping_attempted=%t native_allowed=%t pending_members=%d", requestID, route.ID, missingCapability, nativeGate.ordinaryNeedsTool, nativeGate.mappingAttempted, nativeGate.ready(), len(nativeGate.pending))
+			}
 			var terminal *terminalUpstreamRequestError
 			if errors.As(attemptErr, &terminal) {
 				lease.Release(context.Background())
@@ -636,6 +653,12 @@ func attemptSmartGroupMemberWithPolicy(ctx context.Context, policy smartGroupRet
 				}
 				return nil, terminal
 			}
+			if capabilityErr := explicitCapabilityFailure(response); capabilityErr != nil {
+				if response.Body != nil {
+					response.Body.Close()
+				}
+				return nil, capabilityErr
+			}
 			switch {
 			case err != nil:
 				lastErr = err
@@ -731,7 +754,9 @@ func (s *Service) observeSmartGroupLatency(ctx context.Context, route Route, lea
 }
 
 func (s *Service) smartGroupCandidates(ctx context.Context, group SmartGroup, modelID string) ([]Route, error) {
-	return s.repository.ListGroupRoutes(ctx, group.ID, true, modelID)
+	// Paused members cannot run (eligibility and the limiter enforce this), but their presence
+	// must not be mistaken for an unsupported capability and trigger enterprise.
+	return s.repository.listGroupRoutes(ctx, group.ID, true, modelID, true)
 }
 
 func requestModelID(incoming *http.Request, replay *replayBody) (string, error) {
@@ -1432,15 +1457,18 @@ func filterRoutesByKeywordsAndRequest(input string, keywords []string, routes []
 	filtered := make([]Route, 0, len(routes))
 	for _, route := range routes {
 		effective, simulated := effectiveRequestCapabilities(route, facts, model...)
+		modelID := ""
+		if len(model) > 0 {
+			modelID = model[0]
+		}
+		if route.KeywordMatchMode == KeywordMatchModeSkipOnMatch && matched || !nativeCapabilityBackup(route, modelID) && route.KeywordMatchMode == KeywordMatchModeRequireMatch && !matched {
+			continue
+		}
 		if route.RequestMatchMode == RequestMatchModeMatchOrFallback {
-			modelID := ""
-			if len(model) > 0 {
-				modelID = model[0]
-			}
 			if nativeCapabilityBackup(route, modelID) {
 				// A native backup explicitly covers these capabilities. Ordinary
 				// text still needs its keyword; capability traffic reaches it only
-				// after the ordinary/mapped scheduler pools have been exhausted.
+				// after ordinary tool inability and a failed mapped tool attempt.
 				if requestPolicyAllows(route, facts, model...) && (matched || effective.matches(route.RequestMatchCapabilities)) {
 					filtered = append(filtered, route)
 				}
