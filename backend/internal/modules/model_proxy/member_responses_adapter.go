@@ -383,7 +383,7 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 			if firstString(format, "type") != "json_schema" {
 				return nil, false, mediaError("unsupported output format")
 			}
-			result["text"] = map[string]any{"format": map[string]any{"type": "json_schema", "name": "mapped_output", "strict": true, "schema": format["schema"]}}
+			result["text"] = map[string]any{"format": mappedOutputFormat(format["schema"])}
 			// Some compatible gateways accept text.format but do not forward it.
 			// Keep the actual format requirement visible to the model as well;
 			// the final response still has to pass the compiled schema validator.
