@@ -490,7 +490,8 @@ func (s *Service) proxySmartGroup(w http.ResponseWriter, incoming *http.Request,
 		var lastResponse *http.Response
 		var lastAttemptErr error
 		probeSpec := requestSpec
-		policy := smartGroupRetryPolicy{deadline: startupDeadline, hasAlternatives: len(remaining) > 0}
+		policy := smartGroupRetryPolicy{deadline: startupDeadline, hasAlternatives: len(remaining) > 0,
+			retryMappedStreamErrors: route.ModelMappingEnabled && strings.HasPrefix(routeTargetModel(*route, modelID), "gpt-")}
 		response, attemptErr := attemptSmartGroupMemberWithPolicy(incoming.Context(), policy, func(responseHeaderTimeout time.Duration) (*http.Response, error) {
 			if attempts > 0 {
 				allowed, err := s.limiter.routeRetryAllowed(incoming.Context(), lease)
@@ -585,8 +586,9 @@ func (s *Service) recordSuccessfulRouteRequest(ctx context.Context, routeID stri
 var errSmartGroupStartupBudget = errors.New("smart group exhausted its 150-second startup budget")
 
 type smartGroupRetryPolicy struct {
-	deadline        time.Time
-	hasAlternatives bool
+	deadline                time.Time
+	hasAlternatives         bool
+	retryMappedStreamErrors bool
 }
 
 func attemptSmartGroupMember(ctx context.Context, attempt func(time.Duration) (*http.Response, error)) (*http.Response, error) {
@@ -638,8 +640,9 @@ func attemptSmartGroupMemberWithPolicy(ctx context.Context, policy smartGroupRet
 			if response.Body != nil {
 				response.Body.Close()
 			}
+			retryStream := policy.retryMappedStreamErrors && response.StatusCode == http.StatusForbidden && responseHealth(response).retryableStreamFailure
 			if responseHealth(response).modelMissing || responseHealth(response).credentialError ||
-				response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != http.StatusRequestTimeout {
+				response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != http.StatusRequestTimeout && !retryStream {
 				return nil, lastErr
 			}
 		} else if err != nil {

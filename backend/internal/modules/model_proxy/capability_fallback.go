@@ -118,9 +118,10 @@ func logMemberSelection(requestID, groupID, model, path string, facts requestCap
 		Capabilities   []string                  `json:"capabilities"`
 		Thinking       bool                      `json:"thinking"`
 		NativeState    bool                      `json:"native_state"`
+		NativeSources  []string                  `json:"native_state_sources"`
 		KeywordIndexes []int                     `json:"keyword_indexes"`
 		Members        []memberSelectionDecision `json:"members"`
-	}{requestID, groupID, model, path, capabilities, facts.Thinking, facts.NativeState, keywordIndexes, decisions})
+	}{requestID, groupID, model, path, capabilities, facts.Thinking, facts.NativeState, facts.NativeStateReasons.names(), keywordIndexes, decisions})
 	log.Printf("[model-proxy] selection %s", data)
 }
 

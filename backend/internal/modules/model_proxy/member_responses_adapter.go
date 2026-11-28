@@ -125,6 +125,7 @@ func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, rou
 }
 
 func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
+	source = withoutEmptyNativeOptions(source)
 	if inspectRequestCapabilities(source).NativeClaude {
 		return nil, false, mediaError("native Claude thinking, signatures and provider state cannot be mapped")
 	}

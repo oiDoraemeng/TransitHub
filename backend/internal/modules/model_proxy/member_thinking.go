@@ -7,6 +7,7 @@ import "strings"
 // reasoning are forwarded to a different provider. The original replay payload
 // stays intact for a possible native-member retry.
 func mappedThinkingSource(source map[string]any) (map[string]any, error) {
+	source = withoutEmptyNativeOptions(source)
 	facts := inspectRequestCapabilities(source)
 	if facts.NativeState {
 		return nil, mediaError("opaque Claude state requires a native member")

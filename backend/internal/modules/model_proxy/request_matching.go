@@ -5,6 +5,7 @@ import "strings"
 type requestCapabilities struct {
 	PDF, CodeExecution, JSONSchema, WebSearch, NativeClaude bool
 	Thinking, NativeState                                   bool
+	NativeStateReasons                                      nativeStateReasons
 }
 
 type requestCapabilitiesContextKey struct{}
@@ -27,8 +28,10 @@ func inspectRequestCapabilities(payload map[string]any) requestCapabilities {
 	if thinking, ok := payload["thinking"].(map[string]any); ok {
 		facts.Thinking = firstString(thinking, "type") == "enabled" || firstString(thinking, "type") == "adaptive"
 	}
-	for _, key := range []string{"container", "context_management", "mcp_servers"} {
-		facts.NativeState = facts.NativeState || payload[key] != nil
+	for index, key := range []string{"container", "context_management", "mcp_servers"} {
+		if nativeOptionHasState(key, payload[key]) {
+			facts.NativeStateReasons |= nativeContainer << index
+		}
 	}
 	if config, ok := payload["output_config"].(map[string]any); ok {
 		format, _ := config["format"].(map[string]any)
@@ -55,16 +58,19 @@ func inspectRequestCapabilities(payload map[string]any) requestCapabilities {
 			case "thinking":
 				facts.Thinking = true
 			case "redacted_thinking":
-				facts.Thinking, facts.NativeState = true, true
+				facts.Thinking = true
+				facts.NativeStateReasons |= nativeRedactedThinking
 			case "server_tool_use", "web_search_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "mcp_tool_use", "mcp_tool_result":
-				facts.NativeState = true
+				facts.NativeStateReasons |= nativeServerToolHistory
 			}
 			if kind == "tool_result" || kind == "function_call_output" {
 				return
 			}
 			if kind == "document" {
 				source, _ := v["source"].(map[string]any)
-				facts.NativeState = facts.NativeState || firstString(source, "type") == "file"
+				if firstString(source, "type") == "file" {
+					facts.NativeStateReasons |= nativeFileReference
+				}
 				facts.PDF = facts.PDF || firstString(source, "media_type") == "application/pdf" || mediaMIME(firstString(source, "url"), "") == "application/pdf"
 			}
 			if kind == "input_file" || kind == "file" || kind == "input_image" || kind == "image_url" {
@@ -100,11 +106,14 @@ func inspectRequestCapabilities(payload map[string]any) requestCapabilities {
 		facts.CodeExecution = facts.CodeExecution || kind == "code_interpreter" || versioned || kind == "code_execution"
 		facts.WebSearch = facts.WebSearch || reservedToolVersion(kind, "web_search_") || kind == "web_search" || kind == "web_search_preview"
 		// Dynamic filtering and opaque provider state cannot move to Responses.
-		facts.NativeState = facts.NativeState || reservedToolVersion(kind, "web_search_") && kind != "web_search_20250305" || reservedToolVersion(kind, "web_fetch_") || reservedToolVersion(kind, "computer_") || reservedToolVersion(kind, "tool_search_tool_regex_") || reservedToolVersion(kind, "tool_search_tool_bm25_")
+		if reservedToolVersion(kind, "web_search_") && kind != "web_search_20250305" || reservedToolVersion(kind, "web_fetch_") || reservedToolVersion(kind, "computer_") || reservedToolVersion(kind, "tool_search_tool_regex_") || reservedToolVersion(kind, "tool_search_tool_bm25_") {
+			facts.NativeStateReasons |= nativeToolDefinition
+		}
 		_, nativeGemini := tool["codeExecution"]
 		_, nativeGeminiSnake := tool["code_execution"]
 		facts.CodeExecution = facts.CodeExecution || nativeGemini || nativeGeminiSnake
 	}
+	facts.NativeState = facts.NativeStateReasons != 0
 	facts.NativeClaude = facts.Thinking || facts.NativeState
 	return facts
 }

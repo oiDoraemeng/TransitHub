@@ -193,7 +193,11 @@ func TestSelectionLogsContainReasonsAndKeywordIndexesOnly(t *testing.T) {
 	previous := log.Writer()
 	log.SetOutput(&buffer)
 	defer log.SetOutput(previous)
-	logMemberSelection("req_test", "group", "model", "/v1/messages", requestCapabilities{PDF: true}, []int{2}, []memberSelectionDecision{{"ordinary", "keyword_matched"}, {"mapping", "eligible_mapped_fallback"}})
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(`{"container":{"id":"private-container"},"mcp_servers":[{"authorization_token":"private-token"}],"messages":[{"content":[{"type":"redacted_thinking","data":"private-thinking"}]}]}`), &payload); err != nil {
+		t.Fatal(err)
+	}
+	logMemberSelection("req_test", "group", "model", "/v1/messages", inspectRequestCapabilities(payload), []int{2}, []memberSelectionDecision{{"ordinary", "keyword_matched"}, {"mapping", "eligible_mapped_fallback"}})
 	line := buffer.String()
 	index := strings.Index(line, "selection ")
 	if index < 0 {
@@ -205,6 +209,9 @@ func TestSelectionLogsContainReasonsAndKeywordIndexesOnly(t *testing.T) {
 	}
 	if event["request_id"] != "req_test" || len(event["keyword_indexes"].([]any)) != 1 || len(event["members"].([]any)) != 2 {
 		t.Fatal("selection metadata lost")
+	}
+	if !reflect.DeepEqual(event["native_state_sources"], []any{"container", "mcp_servers", "redacted_thinking"}) || strings.Contains(line, "private-") {
+		t.Fatalf("native reasons missing or private values leaked: %s", line)
 	}
 	for _, field := range []string{"prompt", "content", "signature", "authorization", "upstream_key"} {
 		if _, ok := event[field]; ok {
@@ -219,10 +226,17 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 	var mu sync.Mutex
 	var calls []string
 	ordinaryError, mappedFailure := "context", false
+	mappedFailureMode := ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-")
 		mu.Lock()
 		calls = append(calls, who)
+		mode, mappedAttempts := mappedFailureMode, 0
+		for _, call := range calls {
+			if call == "mapped" {
+				mappedAttempts++
+			}
+		}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if who == "ordinary" && ordinaryError != "" {
@@ -244,6 +258,15 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 			return
 		}
 		if who == "mapped" {
+			if mode == "policy" || mode == "stream_always" || mode == "stream_once" && mappedAttempts == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				code := "upstream_stream_incomplete"
+				if mode == "policy" {
+					code = "content_policy_rejection"
+				}
+				io.WriteString(w, `{"error":{"type":"invalid_request_error","code":"`+code+`","message":"stream disconnected before completion: Upstream request failed"}}`)
+				return
+			}
 			if mappedFailure {
 				w.WriteHeader(400)
 				io.WriteString(w, `{"error":{"message":"Provider does not support this request"}}`)
@@ -347,6 +370,33 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 			}
 		})
 	}
+	for _, path := range []string{"/v1/messages", "/v1/chat/completions"} {
+		for _, tc := range []struct {
+			mode   string
+			want   []string
+			status int
+		}{
+			{"policy", []string{"ordinary", "mapped"}, 403},
+			{"stream_once", []string{"ordinary", "mapped", "mapped"}, 200},
+			{"stream_always", []string{"ordinary", "mapped", "mapped", "enterprise"}, 200},
+		} {
+			t.Run(path+"/"+tc.mode, func(t *testing.T) {
+				ordinaryError, mappedFailure = "context", false
+				mu.Lock()
+				calls, mappedFailureMode = nil, tc.mode
+				mu.Unlock()
+				w := httptest.NewRecorder()
+				svc.proxySmartGroup(w, httptest.NewRequest("POST", path, strings.NewReader(`{"model":"model","messages":[{"role":"user","content":"Hello"}]}`)), *group)
+				mu.Lock()
+				got := append([]string{}, calls...)
+				mappedFailureMode = ""
+				mu.Unlock()
+				if w.Code != tc.status || !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("status=%d calls=%v want=%v body=%s", w.Code, got, tc.want, w.Body.String())
+				}
+			})
+		}
+	}
 	// Portable server capabilities bypass the ordinary member and are actually
 	// converted to Responses tools, with no enterprise call.
 	skip := KeywordMatchModeSkipOnMatch
@@ -374,5 +424,33 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 		if (strings.Contains(tc.body, "code_execution_") || strings.Contains(tc.body, "code_interpreter")) && !strings.Contains(w.Body.String(), "ci_real") {
 			t.Fatal("actual code execution record lost")
 		}
+	}
+	all := append(append([]string{}, policy.RequestMatchCapabilities...), "native_claude")
+	if err := svc.UpdateMemberPolicy(ctx, "user", "fallback-group", routes[0].ID, UpdateMemberPolicyRequest{RequestMatchMode: &skip, RequestMatchCapabilities: &all}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.UpdateMemberPolicy(ctx, "user", "fallback-group", routes[1].ID, UpdateMemberPolicyRequest{SimulateThinking: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ options, route string }{
+		{`"container":{},"mcp_servers":[],"context_management":{"edits":[]}`, "mapped"},
+		{`"container":{"id":"native-only"}`, "enterprise"},
+		{`"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}`, "enterprise"},
+	} {
+		t.Run("native-options/"+tc.options, func(t *testing.T) {
+			ordinaryError, mappedFailure = "", false
+			mu.Lock()
+			calls = nil
+			mu.Unlock()
+			body := `{"model":"model","thinking":{"type":"adaptive"},` + tc.options + `,"messages":[{"role":"user","content":"Hello"}]}`
+			w := httptest.NewRecorder()
+			svc.proxySmartGroup(w, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)), *group)
+			mu.Lock()
+			got := append([]string{}, calls...)
+			mu.Unlock()
+			if w.Code != 200 || !reflect.DeepEqual(got, []string{tc.route}) {
+				t.Fatalf("status=%d calls=%v body=%s", w.Code, got, w.Body.String())
+			}
+		})
 	}
 }

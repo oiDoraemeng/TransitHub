@@ -43,14 +43,14 @@ func TestRequestCapabilitiesUseAttachmentsAndReservedTools(t *testing.T) {
 		{"signature mention is text", `{"messages":[{"role":"user","content":"Explain thinking signatures and web_search."}]}`, requestCapabilities{}},
 		{"client search function", `{"tools":[{"name":"web_search","input_schema":{"type":"object"}}]}`, requestCapabilities{}},
 		{"server search", `{"tools":[{"type":"web_search_20250305","name":"web_search"}]}`, requestCapabilities{WebSearch: true}},
-		{"dynamic filtering stays native", `{"tools":[{"type":"web_search_20260209","name":"web_search"}]}`, requestCapabilities{WebSearch: true, NativeClaude: true, NativeState: true}},
+		{"dynamic filtering stays native", `{"tools":[{"type":"web_search_20260209","name":"web_search"}]}`, requestCapabilities{WebSearch: true, NativeClaude: true, NativeState: true, NativeStateReasons: nativeToolDefinition}},
 		{"Messages schema", `{"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}`, requestCapabilities{JSONSchema: true}},
 		{"Responses schema", `{"text":{"format":{"type":"json_schema","schema":{"type":"object"}}}}`, requestCapabilities{JSONSchema: true}},
 		{"Chat schema", `{"response_format":{"type":"json_schema"}}`, requestCapabilities{JSONSchema: true}},
 		{"adaptive thinking", `{"thinking":{"type":"adaptive"}}`, requestCapabilities{NativeClaude: true, Thinking: true}},
 		{"disabled thinking", `{"thinking":{"type":"disabled"}}`, requestCapabilities{}},
 		{"signed history", `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reason","signature":"opaque"}]}]}`, requestCapabilities{NativeClaude: true, Thinking: true}},
-		{"native search history", `{"messages":[{"role":"assistant","content":[{"type":"web_search_tool_result","content":[]}]}]}`, requestCapabilities{NativeClaude: true, NativeState: true}},
+		{"native search history", `{"messages":[{"role":"assistant","content":[{"type":"web_search_tool_result","content":[]}]}]}`, requestCapabilities{NativeClaude: true, NativeState: true, NativeStateReasons: nativeServerToolHistory}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var payload map[string]any

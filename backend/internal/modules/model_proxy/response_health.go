@@ -15,21 +15,23 @@ const healthResponseLimit = 64 << 10
 // buffering a successful stream. Keep only a bounded JSON prefix or SSE line.
 type healthResponseBody struct {
 	io.ReadCloser
-	streaming        bool
-	buffer           []byte
-	failed           bool
-	modelMissing     bool
-	credentialError  bool
-	requestErrorKind string
-	oversized        bool
-	startupLatency   time.Duration
+	streaming              bool
+	buffer                 []byte
+	failed                 bool
+	modelMissing           bool
+	credentialError        bool
+	requestErrorKind       string
+	retryableStreamFailure bool
+	statusCode             int
+	oversized              bool
+	startupLatency         time.Duration
 }
 
 func trackResponseHealth(response *http.Response) {
 	if response == nil || response.Body == nil {
 		return
 	}
-	body := &healthResponseBody{ReadCloser: response.Body, streaming: isEventStream(response.Header)}
+	body := &healthResponseBody{ReadCloser: response.Body, streaming: isEventStream(response.Header), statusCode: response.StatusCode}
 	response.Body = body
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		// Inspect failures before retry code closes their bodies. Preserve the
@@ -125,6 +127,7 @@ func (b *healthResponseBody) inspectError(raw []byte) {
 	// Decode JSON string escapes before classification. Only an actual error
 	// object is examined; prompt text and successful message content never enter.
 	var decoded any
+	policyCode, accessCode := false, false
 	if json.Unmarshal(raw, &decoded) == nil {
 		var messages func(any)
 		messages = func(value any) {
@@ -132,6 +135,18 @@ func (b *healthResponseBody) inspectError(raw []byte) {
 			case string:
 				text += " " + strings.ToLower(v)
 			case map[string]any:
+				for _, key := range []string{"code", "type", "reason"} {
+					if code, ok := v[key].(string); ok {
+						switch strings.ToLower(strings.TrimSpace(code)) {
+						case "smart_route_stream_commit_failure", "upstream_stream_incomplete":
+							b.retryableStreamFailure = true
+						case "content_policy_violation", "content_policy_rejection", "content_policy", "content_filter", "content_filter_error", "content_moderation", "content_moderation_error":
+							policyCode = true
+						case "invalid_api_key", "authentication_error", "account_suspended", "account_disabled", "subscription_required", "entitlement_required", "not_entitled", "plan_required":
+							accessCode = true
+						}
+					}
+				}
 				for _, key := range []string{"message", "code", "type", "error"} {
 					messages(v[key])
 				}
@@ -141,6 +156,15 @@ func (b *healthResponseBody) inspectError(raw []byte) {
 	}
 	if kind := classifyUpstreamRequestError(text); kind != "" {
 		b.requestErrorKind = kind
+	}
+	if policyCode && !accessCode {
+		b.requestErrorKind = "content_policy_rejection"
+	}
+	if accessCode && b.requestErrorKind == "content_policy_rejection" {
+		b.requestErrorKind = ""
+	}
+	if accessCode {
+		b.retryableStreamFailure = false
 	}
 	for _, marker := range []string{"model_not_found", "unknown_model", "unsupported_model", "model_not_supported", "model does not exist", "model not found", "model is not supported", "模型不存在", "不支持该模型"} {
 		if strings.Contains(text, marker) {
@@ -160,6 +184,9 @@ type terminalUpstreamRequestError struct {
 }
 
 func (e *terminalUpstreamRequestError) Error() string {
+	if e.Kind == "content_policy_rejection" {
+		return "upstream rejected this request under its content policy; automatic account fallback stopped"
+	}
 	if e.Kind == "conversation_blocked" {
 		return "upstream rejected this conversation; automatic account fallback stopped"
 	}
@@ -167,6 +194,11 @@ func (e *terminalUpstreamRequestError) Error() string {
 }
 
 func classifyUpstreamRequestError(text string) string {
+	for _, marker := range []string{"request rejected by the content moderation policy", "request blocked by content moderation", "内容审计命中风险规则，请调整输入后重试"} {
+		if strings.Contains(text, marker) {
+			return "content_policy_rejection"
+		}
+	}
 	for _, marker := range []string{"permanently blocked by the gateway", "conversation_blocked", "conversation has been blocked", "会话已被封禁", "已被网关永久封禁"} {
 		if strings.Contains(text, marker) {
 			return "conversation_blocked"
@@ -187,6 +219,11 @@ func classifyUpstreamRequestError(text string) string {
 
 func (b *healthResponseBody) terminalRequestError() *terminalUpstreamRequestError {
 	switch b.requestErrorKind {
+	case "content_policy_rejection":
+		if !b.credentialError && (b.statusCode == http.StatusForbidden || b.statusCode >= 200 && b.statusCode < 300) {
+			return &terminalUpstreamRequestError{Kind: b.requestErrorKind, Status: http.StatusForbidden}
+		}
+		return nil
 	case "conversation_blocked":
 		return &terminalUpstreamRequestError{Kind: b.requestErrorKind, Status: http.StatusForbidden}
 	case "invalid_request_parameters":
