@@ -24,6 +24,12 @@ func TestOrdinaryServerToolsPreservesResponsesAndDetectsMissingExecution(t *test
 			{"complete search", `{"type":"web_search_20250305","name":"web_search"}`, `{"type":"tool","name":"web_search"}`, `[{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"srv1","content":[]}]`, false},
 			{"quota result preserved", `{"type":"code_execution_20250825","name":"code_execution"}`, `{"type":"tool","name":"code_execution"}`, `[{"type":"server_tool_use","id":"srv1","name":"bash_code_execution","input":{}},{"type":"bash_code_execution_tool_result","tool_use_id":"srv1","content":{"type":"bash_code_execution_tool_result_error","error_code":"too_many_requests"}}]`, false},
 			{"mismatched result", `{"type":"web_search_20250305","name":"web_search"}`, `{"type":"auto"}`, `[{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}},{"type":"code_execution_tool_result","tool_use_id":"srv1","content":{}}]`, true},
+			{"search missing ciphertext", `{"type":"web_search_20250305","name":"web_search"}`, `{"type":"auto"}`, `[{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"srv1","content":[{"type":"web_search_result","url":"https://example.com","title":"Example"}]}]`, true},
+			{"search legacy plaintext state", `{"type":"web_search_20250305","name":"web_search"}`, `{"type":"auto"}`, `[{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"srv1","content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"krs1:UmVhbCBzZWFyY2ggc25pcHBldC4="}]}]`, true},
+			{"native opaque search state preserved", `{"type":"web_search_20250305","name":"web_search"}`, `{"type":"auto"}`, `[{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"srv1","content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"opaque-from-provider"}]},{"type":"text","text":"Found it","citations":[{"type":"web_search_result_location","url":"https://example.com","title":"Example","encrypted_index":"opaque-index","cited_text":"Excerpt"}]}]`, false},
+			{"search missing citation index", `{"type":"web_search_20250305","name":"web_search"}`, `{"type":"auto"}`, `[{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"srv1","content":[]},{"type":"text","text":"Found it","citations":[{"type":"web_search_result_location","url":"https://example.com","title":"Example","cited_text":"Excerpt"}]}]`, true},
+			{"empty code result", `{"type":"code_execution_20250825","name":"code_execution"}`, `{"type":"auto"}`, `[{"type":"server_tool_use","id":"srv1","name":"bash_code_execution","input":{}},{"type":"bash_code_execution_tool_result","tool_use_id":"srv1","content":{}}]`, true},
+			{"real code nonzero exit preserved", `{"type":"code_execution_20250825","name":"code_execution"}`, `{"type":"auto"}`, `[{"type":"server_tool_use","id":"srv1","name":"bash_code_execution","input":{}},{"type":"bash_code_execution_tool_result","tool_use_id":"srv1","content":{"type":"bash_code_execution_result","stdout":"","stderr":"Traceback","return_code":1,"content":[]}}]`, false},
 		} {
 			t.Run(tc.name+map[bool]string{false: " JSON", true: " SSE"}[stream], func(t *testing.T) {
 				var payload map[string]any
@@ -58,6 +64,62 @@ func TestOrdinaryServerToolsPreservesResponsesAndDetectsMissingExecution(t *test
 				}
 			})
 		}
+	}
+}
+
+func TestOrdinaryServerToolsDetectsTextInvocationsAcrossSSEDeltas(t *testing.T) {
+	const call = `<function_calls><invoke name="code_execution_20260521"><parameter name="code">print('CHECK')</parameter></invoke></function_calls>`
+	for _, tc := range []struct {
+		name, text string
+		missing    bool
+	}{
+		{"observed repeated invocation", call + "\n\n" + call + "\n\n" + call, true},
+		{"single invocation", call, true},
+		{"ordinary tool discussion", "Example invocation: " + call, false},
+		{"fenced documentation", "```xml\n" + call + "\n```", false},
+		{"malformed XML", strings.TrimSuffix(call, "</function_calls>"), false},
+		{"custom client tool", strings.ReplaceAll(call, "code_execution_20260521", "my_python"), false},
+		{"plain answer", "The tool is named code_execution_20260521.", false},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{false: " JSON", true: " SSE"}[stream], func(t *testing.T) {
+				var payload map[string]any
+				json.Unmarshal([]byte(`{"tools":[{"type":"code_execution_20250825","name":"code_execution"}]}`), &payload)
+				encoded, _ := json.Marshal(map[string]any{"content": []any{map[string]any{"type": "text", "text": tc.text}}})
+				raw, kind := string(encoded), "application/json"
+				if stream {
+					raw = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+					// Split inside XML tag and attribute names, just like a real stream.
+					for offset := 0; offset < len(tc.text); offset += 7 {
+						part := tc.text[offset:min(offset+7, len(tc.text))]
+						event, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": 2, "delta": map[string]any{"type": "text_delta", "text": part}})
+						raw += "event: content_block_delta\ndata: " + string(event) + "\n\n"
+					}
+					raw += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+					kind = "text/event-stream"
+				}
+				response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {kind}}, Body: io.NopCloser(strings.NewReader(raw))}
+				err := inspectOrdinaryServerTools(payload).check(response)
+				var missing *mappedToolUnavailableError
+				if errors.As(err, &missing) != tc.missing || err != nil && !tc.missing {
+					t.Fatalf("err=%v want missing=%v", err, tc.missing)
+				}
+				out, _ := io.ReadAll(response.Body)
+				if string(out) != raw {
+					t.Fatal("inspection changed response bytes")
+				}
+			})
+		}
+	}
+}
+
+func TestOrdinaryServerToolsChecksStreamingCitationDeltas(t *testing.T) {
+	const raw = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"web_search_result_location\",\"url\":\"https://example.com\",\"title\":\"Example\",\"cited_text\":\"Excerpt\"}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	tools := ordinaryServerTools{names: map[string]bool{"web_search": true}}
+	response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(raw))}
+	var missing *mappedToolUnavailableError
+	if err := tools.check(response); !errors.As(err, &missing) {
+		t.Fatalf("missing citation fields were accepted: %v", err)
 	}
 }
 

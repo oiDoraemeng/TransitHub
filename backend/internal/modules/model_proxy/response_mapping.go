@@ -42,6 +42,7 @@ type mappedResponseContext struct {
 	ClientEffort        *clientReasoningEffort
 	BufferedStream      bool
 	GeminiModelDetail   bool
+	AnthropicMessages   bool
 }
 
 func newMappedResponseContext(incoming *http.Request, replay *replayBody, sourceModel string, mapping map[string]string) (mappedResponseContext, error) {
@@ -60,6 +61,7 @@ func newMappedResponseContext(incoming *http.Request, replay *replayBody, source
 		TargetModel:         targetModel,
 		ResponsesAPI:        incoming.URL.Path == "/v1/responses" || incoming.URL.Path == "/v1/responses/compact",
 		GeminiModelDetail:   incoming.Method == http.MethodGet && strings.HasPrefix(incoming.URL.Path, "/v1beta/models/"),
+		AnthropicMessages:   incoming.URL.Path == "/v1/messages",
 	}
 	if !context.ResponsesAPI || !context.CompatibilityFields {
 		return context, nil
@@ -202,6 +204,9 @@ func rewriteMappedJSON(raw []byte, context mappedResponseContext, streaming bool
 				}
 			}
 		}
+		if context.AnthropicMessages {
+			return completeAnthropicServerToolUsage(data)
+		}
 		return data, nil
 	}
 	metadata := gjson.GetManyBytes(raw, "model", "access_programs", "reasoning")
@@ -228,6 +233,31 @@ func rewriteMappedJSON(raw []byte, context mappedResponseContext, streaming bool
 		}
 	}
 	return result, nil
+}
+
+// Anthropic's ServerToolUsage object has both counters, each defaulting to zero.
+// Several compatible providers emit only the tool they used. Complete that
+// object without touching reported counts, nullable optional objects, opaque
+// state, or the numeric precision of any content/tool arguments.
+func completeAnthropicServerToolUsage(raw []byte) ([]byte, error) {
+	kind := gjson.GetBytes(raw, "type").String()
+	if kind != "message" && kind != "message_delta" {
+		return raw, nil
+	}
+	if !gjson.GetBytes(raw, "usage.server_tool_use").IsObject() {
+		return raw, nil
+	}
+	for _, field := range []string{"web_search_requests", "web_fetch_requests"} {
+		path := "usage.server_tool_use." + field
+		if !gjson.GetBytes(raw, path).Exists() {
+			var err error
+			raw, err = sjson.SetBytes(raw, path, 0)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return raw, nil
 }
 
 func hasMappedResponseMetadata(payload map[string]any) bool {

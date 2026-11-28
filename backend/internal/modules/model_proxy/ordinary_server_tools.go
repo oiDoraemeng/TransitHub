@@ -3,12 +3,15 @@ package model_proxy
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Inspect only reserved server tools, never client functions or prompt words.
@@ -78,6 +81,19 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 	var raw bytes.Buffer
 	reader := io.TeeReader(io.LimitReader(source, maxMappedResponseBytes+1), &raw)
 	var content []any
+	// Text deltas may split an XML tool invocation at any byte boundary. Keep
+	// each text block separate so quoted fragments from unrelated blocks cannot
+	// accidentally become an attempted call.
+	texts := map[int]*strings.Builder{}
+	appendText := func(index int, text string) {
+		if text == "" {
+			return
+		}
+		if texts[index] == nil {
+			texts[index] = &strings.Builder{}
+		}
+		texts[index].WriteString(text)
+	}
 	errorEvent := false
 	if isEventStream(response.Header) {
 		buffered := bufio.NewReaderSize(reader, 32*1024)
@@ -112,11 +128,29 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 			case "content_block_start":
 				if block, ok := data["content_block"].(map[string]any); ok {
 					content = append(content, block)
+					if block["type"] == "text" {
+						appendText(int(numberAsInt64(data["index"])), firstString(block, "text"))
+					}
+				}
+			case "content_block_delta":
+				delta, _ := data["delta"].(map[string]any)
+				if delta["type"] == "text_delta" {
+					appendText(int(numberAsInt64(data["index"])), firstString(delta, "text"))
+				}
+				if delta["type"] == "citations_delta" {
+					// Inspect citations without rewriting any of the original SSE.
+					content = append(content, map[string]any{"type": "text", "citations": []any{delta["citation"]}})
 				}
 			case "message_start":
 				if message, ok := data["message"].(map[string]any); ok {
 					if blocks, ok := message["content"].([]any); ok {
 						content = append(content, blocks...)
+						for index, entry := range blocks {
+							block, _ := entry.(map[string]any)
+							if block["type"] == "text" {
+								appendText(index, firstString(block, "text"))
+							}
+						}
 					}
 				}
 			case "message_stop":
@@ -142,10 +176,21 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 			return nil
 		}
 		content, _ = message["content"].([]any)
+		for index, entry := range content {
+			block, _ := entry.(map[string]any)
+			if block["type"] == "text" {
+				appendText(index, firstString(block, "text"))
+			}
+		}
 	}
 	restore(raw.Bytes())
 	if errorEvent {
 		return nil
+	}
+	for _, text := range texts {
+		if tools.unexecutedXMLCalls(text.String()) {
+			return &mappedToolUnavailableError{"ordinary member emitted reserved server-tool invocations as text without execution"}
+		}
 	}
 	uses, results := map[string]string{}, map[string]string{}
 	for _, entry := range content {
@@ -159,7 +204,24 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 		}
 		if kind == "web_search_tool_result" || kind == "code_execution_tool_result" || kind == "bash_code_execution_tool_result" || kind == "text_editor_code_execution_tool_result" {
 			if block["content"] != nil {
+				if tools.names[strings.TrimSuffix(kind, "_tool_result")] {
+					if err := validateOrdinaryServerToolResult(kind, block["content"]); err != nil {
+						return err
+					}
+				}
 				results[firstString(block, "tool_use_id")] = kind
+			}
+		}
+		if kind == "text" && tools.names["web_search"] {
+			if citations, ok := block["citations"].([]any); ok {
+				for _, entry := range citations {
+					citation, _ := entry.(map[string]any)
+					if citation["type"] == "web_search_result_location" &&
+						(!stringField(citation, "url", false) || !stringField(citation, "title", true) ||
+							!stringField(citation, "encrypted_index", false) || !stringField(citation, "cited_text", true)) {
+						return &mappedToolUnavailableError{"ordinary web search omitted required citation fields"}
+					}
+				}
 			}
 		}
 	}
@@ -177,6 +239,102 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 	for name, required := range tools.required {
 		if required && !completed[name] {
 			return &mappedToolUnavailableError{"ordinary member did not perform the required server tool"}
+		}
+	}
+	return nil
+}
+
+// Only an entire text block made of invocation envelopes is evidence. Ordinary
+// prose, fenced examples, malformed XML, and client function names are ignored.
+// Never execute this text or turn it into a fabricated server_tool_use block.
+func (tools ordinaryServerTools) unexecutedXMLCalls(text string) bool {
+	if !strings.HasPrefix(strings.TrimSpace(text), "<function_calls>") {
+		return false
+	}
+	decoder := xml.NewDecoder(strings.NewReader(text))
+	calls := 0
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return calls > 0
+		}
+		if err != nil {
+			return false
+		}
+		switch token := token.(type) {
+		case xml.CharData:
+			if strings.TrimSpace(string(token)) != "" {
+				return false
+			}
+		case xml.StartElement:
+			if token.Name.Local != "function_calls" || token.Name.Space != "" {
+				return false
+			}
+			var envelope struct {
+				Invokes []struct {
+					Name string `xml:"name,attr"`
+				} `xml:"invoke"`
+			}
+			if decoder.DecodeElement(&envelope, &token) != nil || len(envelope.Invokes) == 0 {
+				return false
+			}
+			for _, invoke := range envelope.Invokes {
+				reserved := tools.names[invoke.Name] ||
+					tools.names["code_execution"] && reservedToolVersion(invoke.Name, "code_execution_") ||
+					tools.names["web_search"] && reservedToolVersion(invoke.Name, "web_search_")
+				if !reserved {
+					return false
+				}
+				calls++
+			}
+		default:
+			return false
+		}
+	}
+}
+
+func stringField(value map[string]any, key string, emptyOK bool) bool {
+	text, ok := value[key].(string)
+	return ok && (emptyOK || text != "")
+}
+
+func validateOrdinaryServerToolResult(kind string, value any) error {
+	invalid := func(message string) error { return &mappedToolUnavailableError{message} }
+	if result, ok := value.(map[string]any); ok && result["type"] == kind+"_error" && stringField(result, "error_code", false) {
+		// Tool errors, including quota/transient errors, are real results. Do not
+		// relabel them as missing capability or change their retry policy.
+		return nil
+	}
+	switch kind {
+	case "web_search_tool_result":
+		results, ok := value.([]any)
+		if !ok {
+			return invalid("ordinary web search returned an invalid result list")
+		}
+		for _, entry := range results {
+			result, _ := entry.(map[string]any)
+			if result["type"] != "web_search_result" || !stringField(result, "url", false) ||
+				!stringField(result, "title", true) || !stringField(result, "encrypted_content", false) {
+				return invalid("ordinary web search omitted required result fields")
+			}
+			// The observed legacy Kiro adapter puts base64-encoded plaintext in
+			// this field. It is not authenticated encrypted continuation state.
+			// Reject only that known wire variant; native opaque strings have no
+			// documented prefix or length that we can otherwise validate here.
+			if token := firstString(result, "encrypted_content"); strings.HasPrefix(token, "krs1:") {
+				plain, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(token, "krs1:"))
+				if err == nil && len(plain) > 0 && utf8.Valid(plain) {
+					return invalid("ordinary web search returned legacy plaintext continuation state instead of encrypted search state")
+				}
+			}
+		}
+	case "bash_code_execution_tool_result":
+		result, _ := value.(map[string]any)
+		_, codeOK := mappedProcessExitCode(result["return_code"])
+		_, filesOK := result["content"].([]any)
+		if result["type"] != "bash_code_execution_result" || !stringField(result, "stdout", true) ||
+			!stringField(result, "stderr", true) || !codeOK || !filesOK {
+			return invalid("ordinary code execution omitted process output or exit status")
 		}
 	}
 	return nil

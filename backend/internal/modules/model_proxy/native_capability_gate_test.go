@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/tidwall/gjson"
 )
 
 func TestNativeCapabilityGateRequiresOrdinaryToolFailureThenMapping(t *testing.T) {
@@ -140,12 +142,20 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 				io.WriteString(w, `{"error":{"type":"authentication_error"}}`)
 				return
 			}
+			if mode == "code-as-text" || mode == "code-mapping-success" {
+				io.WriteString(w, `{"type":"message","content":[{"type":"text","text":"<function_calls><invoke name=\"code_execution_20260521\"><parameter name=\"code\">print(7*9)</parameter></invoke></function_calls>"}],"stop_reason":"end_turn"}`)
+				return
+			}
+			if mode == "search-plaintext" || mode == "search-mapping-success" {
+				io.WriteString(w, `{"type":"message","content":[{"type":"server_tool_use","id":"srv1","name":"web_search","input":{"query":"example"}},{"type":"web_search_tool_result","tool_use_id":"srv1","content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"krs1:UmVhbCBzZWFyY2ggc25pcHBldC4="}]}],"stop_reason":"end_turn"}`)
+				return
+			}
 			io.WriteString(w, `{"id":"ordinary","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"code_execution","input":{"code":"7*9"}}],"stop_reason":"tool_use"}`)
 			return
 		}
 		if who == "mapped" {
 			switch mode {
-			case "capability":
+			case "capability", "code-as-text", "search-plaintext":
 				w.WriteHeader(400)
 				io.WriteString(w, `{"error":{"message":"Unsupported server tool"}}`)
 			case "generic":
@@ -156,6 +166,10 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 				io.WriteString(w, `{"error":{"type":"authentication_error"}}`)
 			case "missing":
 				io.WriteString(w, offloadTextResponse)
+			case "code-mapping-success":
+				io.WriteString(w, `{"id":"resp_shell","model":"gpt-6-luna","status":"completed","output":[{"type":"shell_call","call_id":"call1","action":{"commands":["python -c 'print(7*9)'"],"timeout_ms":1000}},{"type":"shell_call_output","call_id":"call1","output":[{"stdout":"63\n","stderr":"","outcome":{"type":"exit","exit_code":0}}]},{"type":"message","content":[{"type":"output_text","text":"63"}]}],"usage":{"input_tokens":10,"output_tokens":10}}`)
+			case "search-mapping-success":
+				io.WriteString(w, `{"id":"resp_search","model":"gpt-6-luna","status":"completed","output":[{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search","query":"example","sources":[{"type":"url","url":"https://example.com","title":"Example"}]}},{"type":"message","content":[{"type":"output_text","text":"Found Example","annotations":[{"type":"url_citation","url":"https://example.com","title":"Example","start_index":6,"end_index":13}]}]}],"usage":{"input_tokens":10,"output_tokens":10}}`)
 			}
 			return
 		}
@@ -220,13 +234,24 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 		{"generic", []string{"ordinary", "mapped", "enterprise"}, 200},
 		{"access", []string{"ordinary", "mapped", "enterprise"}, 200},
 		{"ordinary-fault", []string{"ordinary", "mapped"}, 502},
+		{"code-as-text", []string{"ordinary", "mapped", "enterprise"}, 200},
+		{"search-plaintext", []string{"ordinary", "mapped", "enterprise"}, 200},
+		{"code-mapping-success", []string{"ordinary", "mapped"}, 200},
+		{"search-mapping-success", []string{"ordinary", "mapped"}, 200},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			mode, calls = tc.mode, nil
 			w := httptest.NewRecorder()
-			svc.proxySmartGroup(w, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"model","messages":[{"role":"user","content":"Calculate 7*9"}],"tools":[{"type":"code_execution_20250825","name":"code_execution"}]}`)), *group)
+			payload := `{"model":"model","messages":[{"role":"user","content":"Calculate 7*9"}],"tools":[{"type":"code_execution_20250825","name":"code_execution"}]}`
+			if strings.HasPrefix(tc.mode, "search-") {
+				payload = `{"model":"model","messages":[{"role":"user","content":"Search for example"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`
+			}
+			svc.proxySmartGroup(w, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(payload)), *group)
 			if w.Code != tc.status || !reflect.DeepEqual(calls, tc.want) {
 				t.Fatalf("status=%d calls=%v want=%v response=%s", w.Code, calls, tc.want, w.Body.String())
+			}
+			if tc.mode == "search-mapping-success" && gjson.Get(w.Body.String(), "usage.server_tool_use.web_fetch_requests").Raw != "0" {
+				t.Fatalf("mapped search omitted the required zero counter: %s", w.Body.String())
 			}
 		})
 	}
