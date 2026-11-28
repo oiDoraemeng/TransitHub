@@ -72,10 +72,13 @@ func TestMappedSearchPreservesRecordsWithoutNativeTokens(t *testing.T) {
 		t.Fatalf("err=%v execution=%v", err, execution)
 	}
 	raw, _ := json.Marshal(converted)
-	for _, part := range []string{`"type":"web_search"`, `"allowed_domains":["openai.com"]`, `"max_tool_calls":2`, `web_search_call.action.sources`} {
+	for _, part := range []string{`"type":"web_search"`, `"allowed_domains":["openai.com"]`, `web_search_call.action.sources`} {
 		if !strings.Contains(string(raw), part) {
 			t.Fatalf("missing %s: %s", part, raw)
 		}
+	}
+	if converted["max_tool_calls"] != nil {
+		t.Fatal("unsupported global tool budget forwarded")
 	}
 	for _, status := range []string{"completed", "failed"} {
 		body := `{"id":"r","status":"completed","output":[{"type":"web_search_call","id":"ws_real","status":"` + status + `","action":{"type":"search","sources":[{"type":"url","url":"https://openai.com/docs"}]}},{"type":"message","content":[{"type":"output_text","text":"Official documentation: https://openai.com/docs"}]}]}`
@@ -95,7 +98,7 @@ func TestMappedSearchPreservesRecordsWithoutNativeTokens(t *testing.T) {
 		if !strings.Contains(string(out), "ws_real") || !strings.Contains(string(out), "https://openai.com/docs") {
 			t.Fatalf("lost real search evidence: %s", out)
 		}
-		for _, invented := range []string{"encrypted_content", "encrypted_index", "server_tool_use"} {
+		for _, invented := range []string{"encrypted_content", "encrypted_index", `"type":"server_tool_use"`} {
 			if strings.Contains(string(out), invented) {
 				t.Fatalf("invented native data: %s", out)
 			}

@@ -23,8 +23,12 @@ var mappedResponseSlots = make(chan struct{}, 8)
 // select members before this point; they must not disable conversion after a
 // Claude alias has already been mapped to GPT. Direct GPT requests in Messages
 // format use the same adapter without inheriting any smart-group policy.
-func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, route Route) (upstreamProtocolRequest, error) {
+func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, route Route, codecs ...*mappedToolCodec) (upstreamProtocolRequest, error) {
 	media, _ := incoming.Context().Value(requestMediaContextKey{}).(requestMedia)
+	if facts, ok := incoming.Context().Value(requestCapabilitiesContextKey{}).(requestCapabilities); ok && facts.MappedSearchHistory && !strings.HasPrefix(routeTargetModel(route, media.Model), "gpt-") {
+		body.Close()
+		return upstreamProtocolRequest{}, mediaError("TransitHub search continuation requires its original mapped member")
+	}
 	chat := incoming.URL.Path == "/v1/chat/completions"
 	if incoming.URL.Path != "/v1/messages" && !chat || !route.ModelMappingEnabled && !strings.HasPrefix(media.Model, "gpt-") {
 		return adaptMediaUpstreamProtocol(incoming, body)
@@ -68,6 +72,16 @@ func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, rou
 	if !strings.HasPrefix(firstString(source, "model"), "gpt-") {
 		return adaptMediaUpstreamProtocol(incoming, io.NopCloser(bytes.NewReader(raw)))
 	}
+	var toolCodec *mappedToolCodec
+	if len(codecs) > 0 {
+		toolCodec = codecs[0]
+	}
+	if toolCodec != nil {
+		source, err = toolCodec.restoreSearchHistory(source)
+		if err != nil {
+			return upstreamProtocolRequest{}, err
+		}
+	}
 	if chat {
 		facts := inspectRequestCapabilities(source)
 		if !facts.present() {
@@ -103,6 +117,18 @@ func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, rou
 	if err != nil {
 		return upstreamProtocolRequest{}, err
 	}
+	if toolCodec != nil {
+		definitions, _ := source["tools"].([]any)
+		for _, entry := range definitions {
+			tool, _ := entry.(map[string]any)
+			if firstString(tool, "type") == "web_search_20250305" {
+				toolCodec.maxSearchUses = numberAsInt64(tool["max_uses"])
+			}
+		}
+		if choice, ok := converted["tool_choice"].(map[string]any); ok {
+			toolCodec.requireSearch = firstString(choice, "type") == "web_search" || firstString(choice, "type") == "web_search_preview"
+		}
+	}
 	if simulateThinking {
 		converted["reasoning"] = map[string]any{"effort": "high", "summary": "auto"}
 	}
@@ -114,7 +140,7 @@ func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, rou
 	handedOff = true
 	return upstreamProtocolRequest{requestURI: "/v1/responses", body: io.NopCloser(bytes.NewReader(encoded)), bufferResponse: true, maxResponseBytes: maxMappedResponseBytes, release: release,
 		responseAdapter: func(response *http.Response) error {
-			if err := offloadResponseToMessagesChecked(response, firstString(source, "model"), stream && !chat, execution, schema, simulateThinking); err != nil {
+			if err := offloadResponseToMessagesWithTools(response, firstString(source, "model"), stream && !chat, execution, schema, toolCodec, simulateThinking); err != nil {
 				return err
 			}
 			if chat {
@@ -258,6 +284,7 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 	}
 	result["input"] = input
 	execution := false
+	hostedShellExecution := false
 	search := false
 	var include []string
 	var tools []any
@@ -273,6 +300,11 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 				return nil, false, mediaError("only one server code execution tool may be mapped")
 			}
 			execution = true
+			if kind == "code_execution_20250825" {
+				hostedShellExecution = true
+				tools = append(tools, map[string]any{"type": "shell", "environment": map[string]any{"type": "container_auto"}})
+				continue
+			}
 			container := map[string]any{"type": "auto"}
 			if kind == "code_interpreter" && tool["container"] != nil {
 				provided, ok := tool["container"].(map[string]any)
@@ -338,7 +370,12 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 				mapped["user_location"] = converted
 			}
 			if maxUses, ok := tool["max_uses"]; ok {
-				result["max_tool_calls"] = maxUses
+				// max_tool_calls is rejected by part of the mapped pool. Enforce
+				// the search count on the buffered response instead of forwarding it.
+				if numberAsInt64(maxUses) < 1 {
+					return nil, false, mediaError("web search max_uses must be positive")
+				}
+				instructions = append(instructions, fmt.Sprintf("Web search budget: call the web_search tool at most %d times in this response.", numberAsInt64(maxUses)))
 			}
 			for key := range tool {
 				switch key {
@@ -358,6 +395,9 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 	if len(tools) > 0 {
 		result["tools"] = tools
 	}
+	if len(instructions) > 0 {
+		result["instructions"] = strings.Join(instructions, "\n\n")
+	}
 	if len(include) > 0 {
 		result["include"] = include
 	}
@@ -369,7 +409,11 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 			result["tool_choice"] = "required"
 		case "tool":
 			if firstString(choice, "name") == "code_execution" && execution {
-				result["tool_choice"] = map[string]any{"type": "code_interpreter"}
+				if hostedShellExecution {
+					result["tool_choice"] = "required"
+				} else {
+					result["tool_choice"] = map[string]any{"type": "code_interpreter"}
+				}
 			} else if name := firstString(choice, "name"); (name == "web_search" || name == "web_search_preview") && search {
 				result["tool_choice"] = map[string]any{"type": name}
 			} else {
@@ -404,6 +448,10 @@ func offloadResponseToMessages(response *http.Response, model string, stream, ex
 }
 
 func offloadResponseToMessagesChecked(response *http.Response, model string, stream, execution bool, schema *jsonschema.Schema, thinking ...bool) error {
+	return offloadResponseToMessagesWithTools(response, model, stream, execution, schema, nil, thinking...)
+}
+
+func offloadResponseToMessagesWithTools(response *http.Response, model string, stream, execution bool, schema *jsonschema.Schema, toolCodec *mappedToolCodec, thinking ...bool) error {
 	simulateThinking := len(thinking) > 0 && thinking[0]
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil
@@ -440,7 +488,42 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 	records := []any{}
 	citations := []any{}
 	output, _ := source["output"].([]any)
-	for _, entry := range output {
+	searchResults := map[string]map[string]any{}
+	searchBlocks := map[int][]any{}
+	searchCount := 0
+	if toolCodec != nil {
+		// Gather annotations before mapping calls: Responses puts cited source
+		// titles on the final message, after the search output item.
+		var annotations []any
+		for _, entry := range output {
+			item, _ := entry.(map[string]any)
+			content, _ := item["content"].([]any)
+			for _, entry := range content {
+				part, _ := entry.(map[string]any)
+				values, _ := part["annotations"].([]any)
+				annotations = append(annotations, values...)
+			}
+		}
+		for index, entry := range output {
+			item, _ := entry.(map[string]any)
+			if item["type"] != "web_search_call" {
+				continue
+			}
+			mapped, sources, err := toolCodec.searchBlocks(item, annotations)
+			if err != nil {
+				return err
+			}
+			searchBlocks[index] = mapped
+			for url, result := range sources {
+				searchResults[url] = result
+			}
+		}
+	}
+	shellBlocks, shellCount, err := mappedShellBlocks(output)
+	if err != nil {
+		return err
+	}
+	for outputIndex, entry := range output {
 		item, ok := entry.(map[string]any)
 		if !ok {
 			return fmt.Errorf("invalid mapped output")
@@ -468,7 +551,22 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 							continue
 						}
 						finalText.WriteString(text)
-						blocks = append(blocks, map[string]any{"type": "text", "text": text})
+						block := map[string]any{"type": "text", "text": text}
+						if toolCodec != nil {
+							var mappedCitations []any
+							for _, entry := range annotations {
+								citation, _ := entry.(map[string]any)
+								result := searchResults[firstString(citation, "url")]
+								if result != nil {
+									// URL citations do not contain verbatim source excerpts.
+									mappedCitations = append(mappedCitations, map[string]any{"type": "web_search_result_location", "url": result["url"], "title": result["title"], "encrypted_index": result["encrypted_content"], "cited_text": ""})
+								}
+							}
+							if len(mappedCitations) > 0 {
+								block["citations"] = mappedCitations
+							}
+						}
+						blocks = append(blocks, block)
 					}
 				}
 			}
@@ -489,6 +587,19 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 				return fmt.Errorf("mapped search did not complete")
 			}
 			records = append(records, map[string]any{"provider": "responses", "type": "web_search_call", "id": item["id"], "status": item["status"], "action": item["action"]})
+			searchCount++
+			if toolCodec != nil {
+				blocks = append(blocks, searchBlocks[outputIndex]...)
+			}
+		case "shell_call":
+			if shellCount == 0 {
+				return fmt.Errorf("mapped provider supplied no completed hosted shell execution")
+			}
+			if !executed {
+				blocks = append(blocks, shellBlocks...)
+				executed = true
+			}
+		case "shell_call_output":
 		case "code_interpreter_call":
 			results, _ := item["outputs"].([]any)
 			var logs []string
@@ -531,7 +642,15 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 		blocks = append([]any{map[string]any{"type": "thinking", "thinking": "", "signature": signature}}, blocks...)
 	}
 	if execution && !executed {
-		return fmt.Errorf("mapped provider did not execute the requested server tool")
+		return &mappedToolUnavailableError{"mapped provider did not execute the requested server tool"}
+	}
+	if toolCodec != nil {
+		if toolCodec.requireSearch && searchCount == 0 {
+			return &mappedToolUnavailableError{"mapped provider did not execute the requested web search"}
+		}
+		if toolCodec.maxSearchUses > 0 && int64(searchCount) > toolCodec.maxSearchUses {
+			return fmt.Errorf("mapped provider exceeded the requested search budget")
+		}
 	}
 	// A function call is an intermediate tool turn, not the final structured
 	// answer. Preserve it so the client can execute the tool and continue.
@@ -549,7 +668,7 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 			}
 		}
 	}
-	if schema == nil {
+	if schema == nil && (toolCodec == nil || searchCount == 0) {
 		seen := map[string]bool{}
 		var sources []string
 		for _, entry := range citations {
@@ -571,8 +690,21 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 	details, _ := usage["input_tokens_details"].(map[string]any)
 	cached := numberAsInt64(details["cached_tokens"])
 	messageUsage := map[string]any{"input_tokens": max(int64(0), numberAsInt64(usage["input_tokens"])-cached), "output_tokens": numberAsInt64(usage["output_tokens"]), "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0}
+	serverUsage := map[string]any{}
+	if searchCount > 0 {
+		serverUsage["web_search_requests"] = searchCount
+	}
+	if shellCount > 0 {
+		serverUsage["code_execution_requests"] = shellCount
+	}
+	if len(serverUsage) > 0 {
+		messageUsage["server_tool_use"] = serverUsage
+	}
 	message := map[string]any{"id": source["id"], "type": "message", "role": "assistant", "model": model, "content": blocks, "stop_reason": stop, "stop_sequence": nil, "usage": messageUsage}
 	metadata := map[string]any{"upstream_protocol": "responses", "upstream_model": model, "tool_records": records, "citations": citations}
+	if toolCodec != nil && searchCount > 0 {
+		metadata["search_state"] = "transithub-v1; not Anthropic ciphertext"
+	}
 	if simulateThinking {
 		metadata["thinking"] = map[string]any{"mode": "mapped_summary", "signature_status": "reserved", "summary_available": summaryAvailable, "history_policy": "visible-content-only"}
 		response.Header.Set("X-TransitHub-Thinking-Mode", "mapped-summary")
@@ -602,8 +734,11 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 			kind := firstString(content, "type")
 			if kind == "text" {
 				start["text"] = ""
+				if content["citations"] != nil {
+					start["citations"] = []any{}
+				}
 			}
-			if kind == "tool_use" {
+			if kind == "tool_use" || kind == "server_tool_use" {
 				start["input"] = map[string]any{}
 			}
 			if kind == "thinking" {
@@ -615,8 +750,13 @@ func offloadResponseToMessagesChecked(response *http.Response, model string, str
 			emit("content_block_start", map[string]any{"index": index, "content_block": start})
 			if kind == "text" {
 				emit("content_block_delta", map[string]any{"index": index, "delta": map[string]any{"type": "text_delta", "text": content["text"]}})
+				if citations, ok := content["citations"].([]any); ok {
+					for _, citation := range citations {
+						emit("content_block_delta", map[string]any{"index": index, "delta": map[string]any{"type": "citations_delta", "citation": citation}})
+					}
+				}
 			}
-			if kind == "tool_use" {
+			if kind == "tool_use" || kind == "server_tool_use" {
 				args, _ := json.Marshal(content["input"])
 				emit("content_block_delta", map[string]any{"index": index, "delta": map[string]any{"type": "input_json_delta", "partial_json": string(args)}})
 			}

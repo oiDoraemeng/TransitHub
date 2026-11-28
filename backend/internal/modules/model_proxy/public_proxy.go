@@ -619,6 +619,13 @@ func attemptSmartGroupMemberWithPolicy(ctx context.Context, policy smartGroupRet
 		if errors.As(err, &mediaErr) {
 			return nil, err
 		}
+		var toolErr *mappedToolUnavailableError
+		if errors.As(err, &toolErr) {
+			if response != nil && response.Body != nil {
+				response.Body.Close()
+			}
+			return nil, err // Try a capable member instead of repeating a text-only answer.
+		}
 		if err == nil && response != nil && response.StatusCode >= 200 && response.StatusCode < 300 && !responseHealth(response).failed {
 			return response, nil
 		}
@@ -861,7 +868,7 @@ func (s *Service) performPreparedAttempt(incoming *http.Request, route Route, bo
 		cleanup()
 		return nil, true, err
 	}
-	protocolRequest, err := adaptMemberUpstreamProtocol(protocolIncoming, protocolBody, route)
+	protocolRequest, err := adaptMemberUpstreamProtocol(protocolIncoming, protocolBody, route, newMappedToolCodec(route.ID, secret))
 	if err != nil {
 		cleanup()
 		return nil, true, err
@@ -1426,6 +1433,19 @@ func filterRoutesByKeywordsAndRequest(input string, keywords []string, routes []
 	for _, route := range routes {
 		effective, simulated := effectiveRequestCapabilities(route, facts, model...)
 		if route.RequestMatchMode == RequestMatchModeMatchOrFallback {
+			modelID := ""
+			if len(model) > 0 {
+				modelID = model[0]
+			}
+			if nativeCapabilityBackup(route, modelID) {
+				// A native backup explicitly covers these capabilities. Ordinary
+				// text still needs its keyword; capability traffic reaches it only
+				// after the ordinary/mapped scheduler pools have been exhausted.
+				if requestPolicyAllows(route, facts, model...) && (matched || effective.matches(route.RequestMatchCapabilities)) {
+					filtered = append(filtered, route)
+				}
+				continue
+			}
 			if requestPolicyAllows(route, facts, model...) && (effective.matches(route.RequestMatchCapabilities) || simulated || !matched) {
 				filtered = append(filtered, route)
 			}

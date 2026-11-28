@@ -5,6 +5,7 @@ import "strings"
 type requestCapabilities struct {
 	PDF, CodeExecution, JSONSchema, WebSearch, NativeClaude bool
 	Thinking, NativeState                                   bool
+	MappedSearchHistory                                     bool
 	NativeStateReasons                                      nativeStateReasons
 }
 
@@ -61,7 +62,12 @@ func inspectRequestCapabilities(payload map[string]any) requestCapabilities {
 				facts.Thinking = true
 				facts.NativeStateReasons |= nativeRedactedThinking
 			case "server_tool_use", "web_search_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "mcp_tool_use", "mcp_tool_result":
-				facts.NativeStateReasons |= nativeServerToolHistory
+				if mappedSearchHistoryBlock(v) {
+					facts.WebSearch = true
+					facts.MappedSearchHistory = true
+				} else {
+					facts.NativeStateReasons |= nativeServerToolHistory
+				}
 			}
 			if kind == "tool_result" || kind == "function_call_output" {
 				return
@@ -196,10 +202,10 @@ func requestPolicyAllows(route Route, facts requestCapabilities, model ...string
 	matched := facts.matches(route.RequestMatchCapabilities)
 	switch route.RequestMatchMode {
 	case RequestMatchModeMatchOrFallback:
-		// Keywords and the fallback stage are checked separately. Even a backup
-		// must cover every requested capability and target a mapped GPT model.
-		return route.ModelMappingEnabled && len(model) > 0 && strings.HasPrefix(routeTargetModel(route, model[0]), "gpt-") &&
-			(!facts.present() || facts.coveredBy(route.RequestMatchCapabilities))
+		// Mapping members can satisfy covered capabilities directly. Native
+		// members with this explicit mode are capability backups; their keyword
+		// gate and final scheduler stage are checked separately.
+		return len(model) > 0 && (!facts.present() || facts.coveredBy(route.RequestMatchCapabilities))
 	case KeywordMatchModeRequireMatch:
 		return (matched || simulated) && (facts.coveredBy(route.RequestMatchCapabilities) || simulated && !facts.present())
 	case KeywordMatchModeSkipOnMatch:
@@ -212,6 +218,9 @@ func requestPolicyAllows(route Route, facts requestCapabilities, model ...string
 func filterRoutesByRequest(facts requestCapabilities, routes []Route, model ...string) []Route {
 	filtered := make([]Route, 0, len(routes))
 	for _, route := range routes {
+		if facts.MappedSearchHistory && (len(model) == 0 || !strings.HasPrefix(routeTargetModel(route, model[0]), "gpt-")) {
+			continue
+		}
 		effective, _ := effectiveRequestCapabilities(route, facts, model...)
 		if effective.NativeClaude && len(model) > 0 && strings.HasPrefix(routeTargetModel(route, model[0]), "gpt-") {
 			continue

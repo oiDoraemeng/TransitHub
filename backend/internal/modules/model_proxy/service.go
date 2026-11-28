@@ -767,13 +767,6 @@ func (s *Service) UpdateMemberPolicy(ctx context.Context, userID, groupID, route
 				if mode != KeywordMatchModeDisabled && len(capabilities) == 0 {
 					return &requestError{Status: 400, Message: "select at least one request capability"}
 				}
-				mapped := member.ModelMappingEnabled
-				if input.ModelMappingEnabled != nil {
-					mapped = *input.ModelMappingEnabled
-				}
-				if mode == RequestMatchModeMatchOrFallback && !mapped {
-					return &requestError{Status: 400, Message: "match_or_fallback requires model mapping"}
-				}
 			}
 		}
 	}

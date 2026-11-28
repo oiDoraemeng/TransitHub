@@ -20,7 +20,7 @@ func TestMappedChatCapabilitiesOnWireAndRestoredProtocol(t *testing.T) {
 		{"PDF", mappedChatPDF, offloadTextResponse, "Blue."},
 		{"execution", mappedChatCode, mappedChatExecuted, "63"},
 		{"schema", `{"model":"alias","messages":[{"role":"user","content":"Return a number"}],"response_format":{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"object","properties":{"answer":{"type":"integer","enum":[323]}},"required":["answer"],"additionalProperties":false}}}}`, strings.Replace(offloadTextResponse, "Blue.", `{\"answer\":323}`, 1), `{"answer":323}`},
-		{"search", `{"model":"alias","messages":[{"role":"user","content":"Find a source"}],"tools":[{"type":"web_search","filters":{"allowed_domains":["example.org"]}}],"tool_choice":{"type":"web_search"}}`, offloadTextResponse, "Blue."},
+		{"search", `{"model":"alias","messages":[{"role":"user","content":"Find a source"}],"tools":[{"type":"web_search","filters":{"allowed_domains":["example.org"]}}],"tool_choice":{"type":"web_search"}}`, mappedSearchFixture, "Documented answer."},
 	} {
 		for _, clientStream := range []bool{false, true} {
 			for _, upstreamStream := range []bool{false, true} {

@@ -53,8 +53,8 @@ func TestCapabilityFallbackEligibilityKeywordsAndNativeState(t *testing.T) {
 		t.Fatal("backup bypassed mixed capability coverage")
 	}
 	route.ModelMappingEnabled = false
-	if requestPolicyAllows(route, requestCapabilities{}, "model") {
-		t.Fatal("native member accepted mapped backup policy")
+	if got := filterRoutesByKeywordsAndRequest("ordinary", []string{"reserved"}, []Route{route}, requestCapabilities{}, "model"); len(got) != 0 {
+		t.Fatal("native capability backup accepted plain traffic without its keyword")
 	}
 }
 
@@ -114,22 +114,63 @@ func TestCapabilityFallbackSchedulerOrderAndKeywordBranch(t *testing.T) {
 	lease.Release(context.Background())
 }
 
-func TestCapabilityFallbackPolicyPersistsAndRequiresMapping(t *testing.T) {
+func TestNativeCapabilityBackupOnlyAfterMapping(t *testing.T) {
+	limiter, client := redisTestLimiter(t)
+	mapped := healthTestRoute(t, client)
+	policy := portableFallbackRoute()
+	mapped.Priority, mapped.ModelMappingEnabled, mapped.ModelMapping, mapped.RequestMatchMode, mapped.RequestMatchCapabilities = 1, true, policy.ModelMapping, policy.RequestMatchMode, policy.RequestMatchCapabilities
+	native := healthTestRoute(t, client)
+	native.Priority = 99 // A backup must not win merely by having higher priority.
+	native.RequestMatchMode, native.RequestMatchCapabilities, native.KeywordMatchMode = RequestMatchModeMatchOrFallback, []string{"code_execution"}, KeywordMatchModeRequireMatch
+	cleanupRedisTestRoutes(t, client, []Route{mapped, native})
+	for _, tc := range []struct {
+		text   string
+		facts  requestCapabilities
+		native bool
+	}{
+		{"ordinary", requestCapabilities{}, false},
+		{"reserved", requestCapabilities{}, true},
+		{"ordinary", requestCapabilities{CodeExecution: true}, true},
+		{"ordinary", requestCapabilities{WebSearch: true}, false},
+	} {
+		got := filterRoutesByRequest(tc.facts, []Route{native}, "model")
+		got = filterRoutesByKeywordsAndRequest(tc.text, []string{"reserved"}, got, tc.facts, "model")
+		if (len(got) == 1) != tc.native {
+			t.Fatalf("text=%s facts=%+v native=%v", tc.text, tc.facts, got)
+		}
+	}
+	for _, tc := range []struct {
+		routes []Route
+		failed bool
+		want   string
+	}{
+		{[]Route{native, mapped}, false, mapped.ID},
+		{[]Route{native}, true, native.ID},
+	} {
+		lease, route, _, err := limiter.acquireWithMappedFallback(context.Background(), tc.routes, "native-capability-backup", routeProbeSpec{ModelID: "model", Path: "/v1/messages"}, requestCapabilities{CodeExecution: true}, false, tc.failed, true)
+		if err != nil || route == nil || route.ID != tc.want {
+			t.Fatalf("route=%v err=%v", route, err)
+		}
+		lease.Release(context.Background())
+	}
+}
+
+func TestCapabilityFallbackPolicyPersistsForMappedAndNativeMembers(t *testing.T) {
 	repo := memberPauseTestRepository(t)
 	seedPauseMember(t, repo, Route{ID: "fallback-policy"}, "a", "b")
 	svc := &Service{repository: repo, accounts: proxyTestAccount{}}
 	ctx := context.Background()
 	mode, caps := RequestMatchModeMatchOrFallback, []string{"pdf", "code_execution", "json_schema", "web_search"}
-	if err := svc.UpdateMemberPolicy(ctx, "user", "a", "fallback-policy", UpdateMemberPolicyRequest{RequestMatchMode: &mode, RequestMatchCapabilities: &caps}); err == nil {
-		t.Fatal("fallback enabled without mapping")
+	if err := svc.UpdateMemberPolicy(ctx, "user", "a", "fallback-policy", UpdateMemberPolicyRequest{RequestMatchMode: &mode, RequestMatchCapabilities: &caps}); err != nil {
+		t.Fatal(err)
 	}
 	enabled, disabled := true, false
 	mapping := map[string]string{"model": "gpt-6-luna"}
 	if err := svc.UpdateMemberPolicy(ctx, "user", "a", "fallback-policy", UpdateMemberPolicyRequest{RequestMatchMode: &mode, RequestMatchCapabilities: &caps, ModelMappingEnabled: &enabled, ModelMapping: &mapping}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.UpdateMemberPolicy(ctx, "user", "a", "fallback-policy", UpdateMemberPolicyRequest{ModelMappingEnabled: &disabled}); err == nil {
-		t.Fatal("partial update left active fallback without mapping")
+	if err := svc.UpdateMemberPolicy(ctx, "user", "a", "fallback-policy", UpdateMemberPolicyRequest{ModelMappingEnabled: &disabled}); err != nil {
+		t.Fatal(err)
 	}
 	for _, group := range []string{"a", "b"} {
 		members, err := repo.ListGroupRoutes(ctx, group, false, "")
@@ -287,6 +328,10 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 						io.WriteString(w, `{"id":"executed","status":"completed","output":[{"type":"code_interpreter_call","id":"ci_real","status":"completed","code":"print(7*9)","outputs":[{"type":"logs","logs":"63\n"}]},{"type":"message","content":[{"type":"output_text","text":"63"}]}]}`)
 						return
 					}
+					if firstString(tool, "type") == "shell" {
+						io.WriteString(w, `{"id":"executed","status":"completed","output":[{"type":"shell_call","call_id":"sh_real","status":"completed","action":{"commands":["python -c 'print(7*9)'"]}},{"type":"shell_call_output","call_id":"sh_real","output":[{"stdout":"63\n","stderr":"","outcome":{"type":"exit","exit_code":0}}]},{"type":"message","content":[{"type":"output_text","text":"63"}]}]}`)
+						return
+					}
 				}
 				io.WriteString(w, strings.Replace(offloadTextResponse, "Blue.", `{\"answer\":323}`, 1))
 				return
@@ -421,7 +466,10 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 		if w.Code != 200 || !reflect.DeepEqual(got, []string{"mapped"}) {
 			t.Fatalf("portable capability calls=%v status=%d body=%s", got, w.Code, w.Body.String())
 		}
-		if (strings.Contains(tc.body, "code_execution_") || strings.Contains(tc.body, "code_interpreter")) && !strings.Contains(w.Body.String(), "ci_real") {
+		if strings.Contains(tc.body, "code_execution_20250825") && (!strings.Contains(w.Body.String(), "bash_code_execution_result") || !strings.Contains(w.Body.String(), `"return_code":0`)) {
+			t.Fatal("actual hosted process outcome lost")
+		}
+		if strings.Contains(tc.body, "code_interpreter") && !strings.Contains(w.Body.String(), "ci_real") {
 			t.Fatal("actual code execution record lost")
 		}
 	}

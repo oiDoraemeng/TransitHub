@@ -8,11 +8,15 @@ import (
 )
 
 func mappedFallbackOnly(route Route, facts requestCapabilities, model string) bool {
-	if route.RequestMatchMode != RequestMatchModeMatchOrFallback {
+	if route.RequestMatchMode != RequestMatchModeMatchOrFallback || nativeCapabilityBackup(route, model) {
 		return false
 	}
 	effective, simulated := effectiveRequestCapabilities(route, facts, model)
 	return !simulated && !effective.matches(route.RequestMatchCapabilities)
+}
+
+func nativeCapabilityBackup(route Route, model string) bool {
+	return route.RequestMatchMode == RequestMatchModeMatchOrFallback && !strings.HasPrefix(routeTargetModel(route, model), "gpt-")
 }
 
 // With no keyword match, a failed ordinary member yields to an explicitly
@@ -51,6 +55,9 @@ func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route,
 	var mapped, primary, backups []Route
 	highestFallback := -1
 	for _, route := range routes {
+		if nativeCapabilityBackup(route, spec.ModelID) {
+			continue
+		}
 		if route.RequestMatchMode == RequestMatchModeMatchOrFallback && requestPolicyAllows(route, facts, spec.ModelID) {
 			mapped = append(mapped, route)
 			if route.Priority > highestFallback {
@@ -59,10 +66,20 @@ func (l *Limiter) acquireWithMappedFallback(ctx context.Context, routes []Route,
 		}
 	}
 	if len(mapped) == 0 {
-		lease, route, err := l.AcquireBest(ctx, routes, requestID, spec)
-		return lease, route, "priority", err
+		hasNativeBackup := false
+		for _, route := range routes {
+			hasNativeBackup = hasNativeBackup || nativeCapabilityBackup(route, spec.ModelID)
+		}
+		if !hasNativeBackup {
+			lease, route, err := l.AcquireBest(ctx, routes, requestID, spec)
+			return lease, route, "priority", err
+		}
 	}
 	for _, route := range routes {
+		if nativeCapabilityBackup(route, spec.ModelID) {
+			backups = append(backups, route)
+			continue
+		}
 		if route.RequestMatchMode == RequestMatchModeMatchOrFallback {
 			if !afterFailure && !mappedFallbackOnly(route, facts, spec.ModelID) {
 				primary = append(primary, route)
