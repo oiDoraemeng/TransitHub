@@ -43,6 +43,8 @@ type mappedResponseContext struct {
 	BufferedStream      bool
 	GeminiModelDetail   bool
 	AnthropicMessages   bool
+	AnthropicBetas      bool
+	AnthropicVersion    string
 }
 
 func newMappedResponseContext(incoming *http.Request, replay *replayBody, sourceModel string, mapping map[string]string) (mappedResponseContext, error) {
@@ -62,6 +64,8 @@ func newMappedResponseContext(incoming *http.Request, replay *replayBody, source
 		ResponsesAPI:        incoming.URL.Path == "/v1/responses" || incoming.URL.Path == "/v1/responses/compact",
 		GeminiModelDetail:   incoming.Method == http.MethodGet && strings.HasPrefix(incoming.URL.Path, "/v1beta/models/"),
 		AnthropicMessages:   incoming.URL.Path == "/v1/messages",
+		AnthropicBetas:      incoming.Header.Get("anthropic-beta") != "" || incoming.URL.Query().Get("beta") == "true",
+		AnthropicVersion:    incoming.Header.Get("anthropic-version"),
 	}
 	if !context.ResponsesAPI || !context.CompatibilityFields {
 		return context, nil
@@ -205,6 +209,13 @@ func rewriteMappedJSON(raw []byte, context mappedResponseContext, streaming bool
 			}
 		}
 		if context.AnthropicMessages {
+			if !streaming {
+				var err error
+				data, err = completeAnthropicNonStreamMessage(data, context)
+				if err != nil {
+					return nil, err
+				}
+			}
 			return completeAnthropicServerToolUsage(data)
 		}
 		return data, nil
