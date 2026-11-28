@@ -23,6 +23,57 @@ func thinkingMappedRoute() Route {
 	return Route{ID: "mapped", ModelMappingEnabled: true, ModelMapping: map[string]string{"alias": "gpt-6-luna"}, SimulateThinking: true, RequestMatchMode: KeywordMatchModeRequireMatch, RequestMatchCapabilities: []string{"json_schema", "web_search"}, KeywordMatchMode: KeywordMatchModeRequireMatch}
 }
 
+func TestExplicitNativeThinkingDoesNotTriggerNativeStateSkip(t *testing.T) {
+	enabled, disabled := true, false
+	ordinary := Route{ID: "ordinary", ThinkingEnabled: &enabled, RequestMatchMode: KeywordMatchModeSkipOnMatch,
+		RequestMatchCapabilities: []string{"pdf", "code_execution", "json_schema", "web_search", "native_claude"}}
+	for _, tc := range []struct {
+		name, body string
+		thinking   *bool
+		want       bool
+	}{
+		{"adaptive", `{"thinking":{"type":"adaptive"}}`, &enabled, true},
+		{"budgeted", `{"thinking":{"type":"enabled","budget_tokens":1024}}`, &enabled, true},
+		{"signed continuation", `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"visible","signature":"native-signature"},{"type":"text","text":"A"}]}]}`, &enabled, true},
+		{"thinking disabled", `{"thinking":{"type":"adaptive"}}`, &disabled, false},
+		{"legacy policy unchanged", `{"thinking":{"type":"adaptive"}}`, nil, false},
+		{"opaque context", `{"thinking":{"type":"adaptive"},"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}}`, &enabled, false},
+		{"redacted state", `{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}]}`, &enabled, false},
+		{"PDF and thinking", `{"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":[{"type":"document","source":{"media_type":"application/pdf"}}]}]}`, &enabled, false},
+		{"search and thinking", `{"thinking":{"type":"adaptive"},"tools":[{"type":"web_search_20250305"}]}`, &enabled, false},
+		{"code and thinking", `{"thinking":{"type":"adaptive"},"tools":[{"type":"code_execution_20250825"}]}`, &enabled, false},
+		{"schema and thinking", `{"thinking":{"type":"adaptive"},"output_config":{"format":{"type":"json_schema"}}}`, &enabled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := ordinary
+			route.ThinkingEnabled = tc.thinking
+			var source map[string]any
+			if err := json.Unmarshal([]byte(tc.body), &source); err != nil {
+				t.Fatal(err)
+			}
+			facts := inspectRequestCapabilities(source)
+			if got := filterRoutesByRequest(facts, []Route{route}, "claude-test"); (len(got) == 1) != tc.want {
+				t.Fatalf("routes=%v facts=%+v want allowed=%v", got, facts, tc.want)
+			}
+		})
+	}
+	// Enabling thinking must never make an unconverted GPT route accept native
+	// input, nor turn a native require-match policy into an ordinary route.
+	for _, mode := range []string{KeywordMatchModeSkipOnMatch, KeywordMatchModeRequireMatch} {
+		route := ordinary
+		route.RequestMatchMode = mode
+		if mode == KeywordMatchModeSkipOnMatch {
+			route.ModelMappingEnabled = true
+			route.ModelMapping = map[string]string{"claude-test": "gpt-6-luna"}
+		}
+		facts := requestCapabilities{Thinking: true, NativeClaude: true}
+		got := filterRoutesByRequest(facts, []Route{route}, "claude-test")
+		if (len(got) == 1) != (mode == KeywordMatchModeRequireMatch) {
+			t.Fatalf("mode=%s routes=%v", mode, got)
+		}
+	}
+}
+
 func TestThinkingPolicyRequiresExplicitOptInAndPreservesOtherCapabilities(t *testing.T) {
 	disabled := false
 	for _, tc := range []struct {

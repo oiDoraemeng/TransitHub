@@ -426,19 +426,24 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 		}
 	}
 	all := append(append([]string{}, policy.RequestMatchCapabilities...), "native_claude")
-	if err := svc.UpdateMemberPolicy(ctx, "user", "fallback-group", routes[0].ID, UpdateMemberPolicyRequest{RequestMatchMode: &skip, RequestMatchCapabilities: &all}); err != nil {
+	if err := svc.UpdateMemberPolicy(ctx, "user", "fallback-group", routes[0].ID, UpdateMemberPolicyRequest{ThinkingEnabled: &enabled, RequestMatchMode: &skip, RequestMatchCapabilities: &all}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.UpdateMemberPolicy(ctx, "user", "fallback-group", routes[1].ID, UpdateMemberPolicyRequest{SimulateThinking: &enabled}); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ options, route string }{
-		{`"container":{},"mcp_servers":[],"context_management":{"edits":[]}`, "mapped"},
-		{`"container":{"id":"native-only"}`, "enterprise"},
-		{`"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}`, "enterprise"},
+	for _, tc := range []struct {
+		options, ordinaryError string
+		routes                 []string
+	}{
+		{`"container":{},"mcp_servers":[],"context_management":{"edits":[]}`, "", []string{"ordinary"}},
+		{`"container":null`, "context", []string{"ordinary", "mapped"}},
+		{`"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"],"additionalProperties":false}}}`, "", []string{"mapped"}},
+		{`"container":{"id":"native-only"}`, "", []string{"enterprise"}},
+		{`"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}`, "", []string{"enterprise"}},
 	} {
 		t.Run("native-options/"+tc.options, func(t *testing.T) {
-			ordinaryError, mappedFailure = "", false
+			ordinaryError, mappedFailure = tc.ordinaryError, false
 			mu.Lock()
 			calls = nil
 			mu.Unlock()
@@ -448,7 +453,7 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 			mu.Lock()
 			got := append([]string{}, calls...)
 			mu.Unlock()
-			if w.Code != 200 || !reflect.DeepEqual(got, []string{tc.route}) {
+			if w.Code != 200 || !reflect.DeepEqual(got, tc.routes) {
 				t.Fatalf("status=%d calls=%v body=%s", w.Code, got, w.Body.String())
 			}
 		})

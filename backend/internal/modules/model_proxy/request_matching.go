@@ -173,9 +173,16 @@ func canSimulateMappedThinking(route Route, facts requestCapabilities, model ...
 
 func effectiveRequestCapabilities(route Route, facts requestCapabilities, model ...string) (requestCapabilities, bool) {
 	simulated := canSimulateMappedThinking(route, facts, model...)
-	if simulated {
-		// Only the explicitly supported thinking format is transferable. Opaque
-		// provider state must never be cleared along with the thinking flag.
+	// An explicit native thinking switch takes precedence over the broad native
+	// capability skip. Otherwise that skip silently excludes even ordinary
+	// thinking requests and forces them through format simulation. Keep legacy
+	// nil switches, require-match policies, GPT targets and opaque state intact.
+	nativeThinking := route.RequestMatchMode == KeywordMatchModeSkipOnMatch &&
+		route.ThinkingEnabled != nil && *route.ThinkingEnabled && facts.Thinking && !facts.NativeState &&
+		len(model) > 0 && !strings.HasPrefix(routeTargetModel(route, model[0]), "gpt-")
+	if simulated || nativeThinking {
+		// Only the supported thinking facet is satisfied here. Opaque provider
+		// state must never be cleared along with the thinking flag.
 		facts.NativeClaude = false
 	}
 	return facts, simulated
