@@ -103,3 +103,21 @@ func TestMappedExplicitCodeExecutionRequestsHostedShell(t *testing.T) {
 		}
 	}
 }
+
+func TestOrdinaryExplicitExecutionAllowsIntermediateClientTool(t *testing.T) {
+	var payload map[string]any
+	json.Unmarshal([]byte(`{"messages":[{"role":"user","content":"Execute this Python script after looking up its input file."}],"tools":[{"type":"code_execution_20250825","name":"code_execution"},{"name":"lookup_file","input_schema":{"type":"object"}}]}`), &payload)
+	for _, raw := range []string{
+		`{"type":"message","content":[{"type":"tool_use","id":"client1","name":"lookup_file","input":{"name":"input.csv"}}],"stop_reason":"tool_use"}`,
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"client1\",\"name\":\"lookup_file\",\"input\":{}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	} {
+		kind := "application/json"
+		if strings.HasPrefix(raw, "event:") {
+			kind = "text/event-stream"
+		}
+		response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {kind}}, Body: io.NopCloser(strings.NewReader(raw))}
+		if err := inspectOrdinaryServerTools(payload).check(response); err != nil {
+			t.Fatalf("valid intermediate client tool triggered capability fallback: %v", err)
+		}
+	}
+}

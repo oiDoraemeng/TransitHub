@@ -18,14 +18,17 @@ import (
 // Buffer before forwarding so a failed tool call cannot leak a partial answer
 // before a different member handles the same request. Successful bytes survive.
 type ordinaryServerTools struct {
-	names    map[string]bool
-	required map[string]bool
+	names             map[string]bool
+	required          map[string]bool
+	clientNames       map[string]bool
+	allowIntermediate bool
 }
 
 var ordinaryToolResponseSlots = make(chan struct{}, 8)
 
 func inspectOrdinaryServerTools(payload map[string]any) ordinaryServerTools {
 	result := ordinaryServerTools{names: map[string]bool{}, required: map[string]bool{}}
+	result.clientNames = map[string]bool{}
 	tools, _ := payload["tools"].([]any)
 	clientTools := false
 	for _, entry := range tools {
@@ -38,6 +41,7 @@ func inspectOrdinaryServerTools(payload map[string]any) ordinaryServerTools {
 			result.names[name], result.names["bash_code_execution"], result.names["text_editor_code_execution"] = true, true, true
 		default:
 			clientTools = true
+			result.clientNames[name] = name != ""
 		}
 	}
 	choice, _ := payload["tool_choice"].(map[string]any)
@@ -51,6 +55,7 @@ func inspectOrdinaryServerTools(payload map[string]any) ordinaryServerTools {
 		// Only a direct instruction in the current user message adds this
 		// requirement; declarations, code examples and quoted tool data do not.
 		result.required["code_execution"] = true
+		result.allowIntermediate = true
 	}
 	return result
 }
@@ -86,6 +91,7 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 	var raw bytes.Buffer
 	reader := io.TeeReader(io.LimitReader(source, maxMappedResponseBytes+1), &raw)
 	var content []any
+	stopReason := ""
 	// Text deltas may split an XML tool invocation at any byte boundary. Keep
 	// each text block separate so quoted fragments from unrelated blocks cannot
 	// accidentally become an attempted call.
@@ -160,6 +166,9 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 				}
 			case "message_stop":
 				terminal = true
+			case "message_delta":
+				delta, _ := data["delta"].(map[string]any)
+				stopReason = firstString(delta, "stop_reason")
 			}
 			if terminal {
 				break
@@ -181,6 +190,7 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 			return nil
 		}
 		content, _ = message["content"].([]any)
+		stopReason = firstString(message, "stop_reason")
 		for index, entry := range content {
 			block, _ := entry.(map[string]any)
 			if block["type"] == "text" {
@@ -198,11 +208,15 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 		}
 	}
 	uses, results := map[string]string{}, map[string]string{}
+	clientPending := false
 	for _, entry := range content {
 		block, _ := entry.(map[string]any)
 		kind, name := firstString(block, "type"), firstString(block, "name")
 		if kind == "tool_use" && tools.names[name] {
 			return &mappedToolUnavailableError{"ordinary member returned a client tool call for a reserved server tool"}
+		}
+		if kind == "tool_use" && tools.clientNames[name] && stopReason == "tool_use" {
+			clientPending = true
 		}
 		if kind == "server_tool_use" && tools.names[name] {
 			uses[firstString(block, "id")] = name
@@ -242,6 +256,9 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 		}
 	}
 	for name, required := range tools.required {
+		if name == "code_execution" && tools.allowIntermediate && clientPending {
+			continue
+		}
 		if required && !completed[name] {
 			return &mappedToolUnavailableError{"ordinary member did not perform the required server tool"}
 		}
