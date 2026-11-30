@@ -423,6 +423,11 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 			return nil, false, mediaError("unsupported tool_choice")
 		}
 	}
+	if hostedShellExecution && len(tools) == 1 && inspectOrdinaryServerTools(source).required["code_execution"] {
+		// Preserve an explicit execution instruction when the original caller
+		// left tool_choice at auto. The only declared tool is hosted shell.
+		result["tool_choice"] = "required"
+	}
 	if config, ok := source["output_config"].(map[string]any); ok {
 		if format, ok := config["format"].(map[string]any); ok {
 			if firstString(format, "type") != "json_schema" {

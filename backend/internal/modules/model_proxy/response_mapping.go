@@ -216,7 +216,12 @@ func rewriteMappedJSON(raw []byte, context mappedResponseContext, streaming bool
 					return nil, err
 				}
 			}
-			return completeAnthropicServerToolUsage(data)
+			var err error
+			data, err = completeAnthropicServerToolUsage(data)
+			if err != nil {
+				return nil, err
+			}
+			return completeAnthropicSearchResultFields(data)
 		}
 		return data, nil
 	}

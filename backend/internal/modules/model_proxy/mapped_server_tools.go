@@ -204,7 +204,9 @@ func (c *mappedToolCodec) searchBlocks(item map[string]any, annotations []any) (
 		if err != nil {
 			return nil, nil, err
 		}
-		result := map[string]any{"type": "web_search_result", "url": url, "title": title, "encrypted_content": token}
+		// The response field is required but nullable. Responses does not supply
+		// a page age; retain that uncertainty instead of omitting the field.
+		result := map[string]any{"type": "web_search_result", "url": url, "title": title, "encrypted_content": token, "page_age": nil}
 		results = append(results, result)
 		byURL[url] = result
 		if len(results) >= 100 {

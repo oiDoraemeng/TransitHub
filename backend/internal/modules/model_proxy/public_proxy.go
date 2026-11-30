@@ -911,8 +911,13 @@ func (s *Service) performPreparedAttempt(incoming *http.Request, route Route, bo
 	// Apply the member's effort after alias/protocol conversion. With no override,
 	// preserve the Dora Luna max default, including converted Gemini aliases.
 	if !route.ModelMappingEnabled {
-		responseMapping = mappedResponseContext{Enabled: responseMapping.Enabled, SourceModel: responseMapping.SourceModel,
-			ResponsesAPI: responseMapping.ResponsesAPI, GeminiModelDetail: responseMapping.GeminiModelDetail}
+		// Disable only alias-specific behavior. The incoming protocol still
+		// determines response compatibility for ordinary and native members.
+		responseMapping.CompatibilityFields = false
+		responseMapping.TargetModel = ""
+		responseMapping.ReasoningMode = ""
+		responseMapping.ReasoningEffort = ""
+		responseMapping.ClientEffort = nil
 	}
 	body, responseMapping, err = applyUpstreamReasoning(baseURL, protocolRequest.requestURI, body, responseMapping, route.ReasoningEffort)
 	if err != nil {

@@ -46,6 +46,11 @@ func inspectOrdinaryServerTools(payload map[string]any) ordinaryServerTools {
 	} else if firstString(choice, "type") == "any" && !clientTools {
 		// Any one of the declared server tools suffices.
 		result.required["*"] = len(result.names) > 0
+	} else if (choice == nil || firstString(choice, "type") == "auto") && result.names["code_execution"] && explicitlyRequestsCodeExecution(payload) {
+		// Auto tool choice does not make a plain-text answer an executed script.
+		// Only a direct instruction in the current user message adds this
+		// requirement; declarations, code examples and quoted tool data do not.
+		result.required["code_execution"] = true
 	}
 	return result
 }

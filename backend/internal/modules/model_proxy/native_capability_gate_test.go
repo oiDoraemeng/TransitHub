@@ -2,6 +2,7 @@ package model_proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -137,6 +138,10 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 		calls = append(calls, who)
 		w.Header().Set("Content-Type", "application/json")
 		if who == "ordinary" {
+			if strings.HasPrefix(mode, "code-fence-") {
+				io.WriteString(w, `{"type":"message","content":[{"type":"text","text":"`+"```python\\nprint(7*9)\\n```\\n\\n63"+`"}],"stop_reason":"end_turn"}`)
+				return
+			}
 			if mode == "ordinary-fault" {
 				w.WriteHeader(403)
 				io.WriteString(w, `{"error":{"type":"authentication_error"}}`)
@@ -155,7 +160,7 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 		}
 		if who == "mapped" {
 			switch mode {
-			case "capability", "code-as-text", "search-plaintext":
+			case "capability", "code-as-text", "search-plaintext", "code-fence-fallback":
 				w.WriteHeader(400)
 				io.WriteString(w, `{"error":{"message":"Unsupported server tool"}}`)
 			case "generic":
@@ -166,7 +171,13 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 				io.WriteString(w, `{"error":{"type":"authentication_error"}}`)
 			case "missing":
 				io.WriteString(w, offloadTextResponse)
-			case "code-mapping-success":
+			case "code-mapping-success", "code-fence-mapping-success":
+				if mode == "code-fence-mapping-success" {
+					var payload map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["tool_choice"] != "required" {
+						t.Errorf("explicit execution did not request hosted shell: %v %v", payload, err)
+					}
+				}
 				io.WriteString(w, `{"id":"resp_shell","model":"gpt-6-luna","status":"completed","output":[{"type":"shell_call","call_id":"call1","action":{"commands":["python -c 'print(7*9)'"],"timeout_ms":1000}},{"type":"shell_call_output","call_id":"call1","output":[{"stdout":"63\n","stderr":"","outcome":{"type":"exit","exit_code":0}}]},{"type":"message","content":[{"type":"output_text","text":"63"}]}],"usage":{"input_tokens":10,"output_tokens":10}}`)
 			case "search-mapping-success":
 				io.WriteString(w, `{"id":"resp_search","model":"gpt-6-luna","status":"completed","output":[{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search","query":"example","sources":[{"type":"url","url":"https://example.com","title":"Example"}]}},{"type":"message","content":[{"type":"output_text","text":"Found Example","annotations":[{"type":"url_citation","url":"https://example.com","title":"Example","start_index":6,"end_index":13}]}]}],"usage":{"input_tokens":10,"output_tokens":10}}`)
@@ -238,11 +249,21 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 		{"search-plaintext", []string{"ordinary", "mapped", "enterprise"}, 200},
 		{"code-mapping-success", []string{"ordinary", "mapped"}, 200},
 		{"search-mapping-success", []string{"ordinary", "mapped"}, 200},
+		{"code-fence-mapping-success", []string{"ordinary", "mapped"}, 200},
+		{"code-fence-fallback", []string{"ordinary", "mapped", "enterprise"}, 200},
+		{"code-fence-optional", []string{"ordinary"}, 200},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			mode, calls = tc.mode, nil
 			w := httptest.NewRecorder()
 			payload := `{"model":"model","messages":[{"role":"user","content":"Calculate 7*9"}],"tools":[{"type":"code_execution_20250825","name":"code_execution"}]}`
+			if strings.HasPrefix(tc.mode, "code-fence-") {
+				instruction := "Write and execute a Python script that prints 7*9."
+				if tc.mode == "code-fence-optional" {
+					instruction = "Explain this Python script without executing it."
+				}
+				payload = `{"model":"model","messages":[{"role":"user","content":"` + instruction + `"}],"tools":[{"type":"code_execution_20250825","name":"code_execution"}]}`
+			}
 			if strings.HasPrefix(tc.mode, "search-") {
 				payload = `{"model":"model","messages":[{"role":"user","content":"Search for example"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`
 			}
@@ -252,6 +273,15 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 			}
 			if tc.mode == "search-mapping-success" && gjson.Get(w.Body.String(), "usage.server_tool_use.web_fetch_requests").Raw != "0" {
 				t.Fatalf("mapped search omitted the required zero counter: %s", w.Body.String())
+			}
+			if tc.mode == "search-mapping-success" && gjson.Get(w.Body.String(), "content.1.content.0.page_age").Raw != "null" {
+				t.Fatalf("mapped search omitted nullable page_age: %s", w.Body.String())
+			}
+			if tc.mode == "code-fence-mapping-success" {
+				result := gjson.Get(w.Body.String(), "content.1.content")
+				if result.Get("type").String() != "bash_code_execution_result" || result.Get("return_code").Raw != "0" || result.Get("stdout").String() != "63\n" {
+					t.Fatalf("missing mapped process outcome: %s", w.Body.String())
+				}
 			}
 		})
 	}

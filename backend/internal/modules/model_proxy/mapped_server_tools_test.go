@@ -47,6 +47,9 @@ func TestMappedSearchStandardBlocksAndAuthenticatedContinuation(t *testing.T) {
 		t.Fatal("missing paired search blocks")
 	}
 	item := result["content"].([]any)[0].(map[string]any)
+	if age, exists := item["page_age"]; !exists || age != nil {
+		t.Fatal("search response must include nullable page_age")
+	}
 	text := blocks[2].(map[string]any)
 	citation := text["citations"].([]any)[0].(map[string]any)
 	if citation["encrypted_index"] != item["encrypted_content"] || citation["cited_text"] != "" {
@@ -102,6 +105,10 @@ func TestMappedSearchStreamsToolInputsAndCompleteResultBlocks(t *testing.T) {
 		}
 		if b, ok := event["content_block"].(map[string]any); ok && b["type"] == "web_search_tool_result" {
 			result = len(b["content"].([]any)) == 1
+			item := b["content"].([]any)[0].(map[string]any)
+			if age, exists := item["page_age"]; !exists || age != nil {
+				t.Fatal("search SSE response omitted nullable page_age")
+			}
 		}
 	}
 	if !input || !result || events[len(events)-1]["type"] != "message_stop" {

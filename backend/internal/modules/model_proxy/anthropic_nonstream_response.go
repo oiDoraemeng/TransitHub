@@ -50,3 +50,35 @@ func completeAnthropicNonStreamMessage(raw []byte, context mappedResponseContext
 	}
 	return raw, nil
 }
+
+// A search result's page_age is required-but-nullable in the response contract,
+// even though the corresponding request/history field is optional. Apply the
+// same default to native JSON and SSE result blocks without touching state.
+func completeAnthropicSearchResultFields(raw []byte) ([]byte, error) {
+	var blocks []string
+	switch gjson.GetBytes(raw, "type").String() {
+	case "message":
+		for index := range gjson.GetBytes(raw, "content").Array() {
+			blocks = append(blocks, "content."+strconv.Itoa(index))
+		}
+	case "content_block_start":
+		blocks = []string{"content_block"}
+	}
+	for _, path := range blocks {
+		block := gjson.GetBytes(raw, path)
+		if block.Get("type").String() != "web_search_tool_result" || !block.Get("content").IsArray() {
+			continue
+		}
+		for index, result := range block.Get("content").Array() {
+			if result.Get("type").String() != "web_search_result" || result.Get("page_age").Exists() {
+				continue
+			}
+			var err error
+			raw, err = sjson.SetRawBytes(raw, path+".content."+strconv.Itoa(index)+".page_age", []byte("null"))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return raw, nil
+}

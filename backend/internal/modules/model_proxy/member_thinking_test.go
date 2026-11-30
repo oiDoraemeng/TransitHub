@@ -507,7 +507,17 @@ func TestThinkingSmartGroupRepeatedRequestsUseMappingAndNativeModePreservesSigna
 		t.Fatal(err)
 	}
 	w := request(fresh)
-	if w.Code != 200 || w.Body.String() != nativeResponse || mappedCalls.Load() != 20 || nativeCalls.Load() != 1 {
+	if w.Code != 200 || mappedCalls.Load() != 20 || nativeCalls.Load() != 1 {
 		t.Fatalf("native mode altered signature: status=%d mapped=%d native=%d body=%s", w.Code, mappedCalls.Load(), nativeCalls.Load(), w.Body.String())
 	}
+	// Required nullable response fields may be added. Every value actually
+	// supplied by the native provider, especially its signature, must survive.
+	var original, actual any
+	if err := json.Unmarshal([]byte(nativeResponse), &original); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &actual); err != nil {
+		t.Fatal(err)
+	}
+	assertExistingJSONValues(t, "$", original, actual)
 }
