@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // Inspect only reserved server tools, never client functions or prompt words.
@@ -22,6 +25,7 @@ type ordinaryServerTools struct {
 	required          map[string]bool
 	clientNames       map[string]bool
 	allowIntermediate bool
+	schema            *jsonschema.Schema
 }
 
 var ordinaryToolResponseSlots = make(chan struct{}, 8)
@@ -61,7 +65,7 @@ func inspectOrdinaryServerTools(payload map[string]any) ordinaryServerTools {
 }
 
 func (tools ordinaryServerTools) check(response *http.Response) error {
-	if len(tools.names) == 0 || response == nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	if len(tools.names) == 0 && tools.schema == nil || response == nil || response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil
 	}
 	select {
@@ -207,6 +211,9 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 			return &mappedToolUnavailableError{"ordinary member emitted reserved server-tool invocations as text without execution"}
 		}
 	}
+	if tools.names["web_search"] && ordinaryPlaintextSearchEnvelope(content, texts) {
+		return &mappedToolUnavailableError{"ordinary web search returned the known plaintext search envelope without native continuation state"}
+	}
 	uses, results := map[string]string{}, map[string]string{}
 	clientPending := false
 	for _, entry := range content {
@@ -263,7 +270,58 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 			return &mappedToolUnavailableError{"ordinary member did not perform the required server tool"}
 		}
 	}
+	if tools.schema != nil && stopReason == "" {
+		return &structuredOutputError{"native structured response has no completion stop reason"}
+	}
+	if tools.schema != nil && stopReason == "end_turn" {
+		indexes := make([]int, 0, len(texts))
+		for index := range texts {
+			indexes = append(indexes, index)
+		}
+		sort.Ints(indexes)
+		var final strings.Builder
+		for _, index := range indexes {
+			final.WriteString(texts[index].String())
+		}
+		value, err := jsonschema.UnmarshalJSON(strings.NewReader(final.String()))
+		if err != nil {
+			return &structuredOutputError{"native member's final structured output is not JSON"}
+		}
+		if err := tools.schema.Validate(value); err != nil {
+			// Do not log validation errors containing the user's output/schema.
+			return &structuredOutputError{"native member's final output violates the requested JSON Schema"}
+		}
+	}
 	return nil
+}
+
+// Positive identification of the recorded legacy adapter's exact wire shape:
+// its encrypted_content is printed verbatim as the excerpt in its numbered
+// "Search results for" answer. This is not a length/alphabet/prefix heuristic
+// for arbitrary native ciphertext. A source link alone or absent citations is
+// not sufficient evidence; real search results can legitimately go uncited.
+func ordinaryPlaintextSearchEnvelope(content []any, texts map[int]*strings.Builder) bool {
+	for _, entry := range content {
+		block, _ := entry.(map[string]any)
+		if block["type"] != "web_search_tool_result" {
+			continue
+		}
+		results, _ := block["content"].([]any)
+		for index, entry := range results {
+			result, _ := entry.(map[string]any)
+			excerpt := firstString(result, "encrypted_content")
+			if excerpt == "" || firstString(result, "url") == "" {
+				continue
+			}
+			item := fmt.Sprintf("\n%d. **%s**\n   %s\n   Source: %s\n\n", index+1, firstString(result, "title"), excerpt, firstString(result, "url"))
+			for _, text := range texts {
+				if strings.HasPrefix(text.String(), "Search results for \"") && strings.Contains(text.String(), item) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // Only an entire text block made of invocation envelopes is evidence. Ordinary

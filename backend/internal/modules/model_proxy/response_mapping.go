@@ -209,14 +209,17 @@ func rewriteMappedJSON(raw []byte, context mappedResponseContext, streaming bool
 			}
 		}
 		if context.AnthropicMessages {
-			if !streaming {
-				var err error
-				data, err = completeAnthropicNonStreamMessage(data, context)
-				if err != nil {
-					return nil, err
-				}
-			}
 			var err error
+			// A message_start embeds the same Message envelope. Its nullable
+			// fields must not depend on whether the transport is streaming.
+			data, err = completeAnthropicNonStreamMessage(data, context)
+			if err != nil {
+				return nil, err
+			}
+			data, err = completeAnthropicStreamEvent(data, context)
+			if err != nil {
+				return nil, err
+			}
 			data, err = completeAnthropicServerToolUsage(data)
 			if err != nil {
 				return nil, err

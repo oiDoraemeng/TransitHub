@@ -637,11 +637,12 @@ func attemptSmartGroupMemberWithPolicy(ctx context.Context, policy smartGroupRet
 			return nil, err
 		}
 		var toolErr *mappedToolUnavailableError
-		if errors.As(err, &toolErr) {
+		var formatErr *structuredOutputError
+		if errors.As(err, &toolErr) || errors.As(err, &formatErr) {
 			if response != nil && response.Body != nil {
 				response.Body.Close()
 			}
-			return nil, err // Try a capable member instead of repeating a text-only answer.
+			return nil, err // The format adapter already tried its one correction.
 		}
 		if err == nil && response != nil && response.StatusCode >= 200 && response.StatusCode < 300 && !responseHealth(response).failed {
 			return response, nil
@@ -839,6 +840,19 @@ func (s *Service) performAttempt(incoming *http.Request, route Route, bodyFactor
 }
 
 func (s *Service) performAttemptWithResponseHeaderTimeout(incoming *http.Request, route Route, bodyFactory func() (io.ReadCloser, error), modelMapping map[string]string, responseMapping mappedResponseContext, synchronousRequest bool, responseHeaderTimeout time.Duration) (*http.Response, bool, error) {
+	response, retryable, err := s.performSingleAttemptWithResponseHeaderTimeout(incoming, route, bodyFactory, modelMapping, responseMapping, synchronousRequest, responseHeaderTimeout)
+	var formatErr *structuredOutputError
+	if errors.As(err, &formatErr) && incoming.Context().Err() == nil {
+		// One bounded same-member correction; generic 429/503/transport failures
+		// do not enter this path. A second format failure yields to the existing
+		// mapped backup policy, without qualifying for enterprise tool fallback.
+		log.Printf("[model-proxy] structured_output_repair route_id=%s attempt=2", route.ID)
+		return s.performSingleAttemptWithResponseHeaderTimeout(withStructuredRepair(incoming), route, bodyFactory, modelMapping, responseMapping, synchronousRequest, responseHeaderTimeout)
+	}
+	return response, retryable, err
+}
+
+func (s *Service) performSingleAttemptWithResponseHeaderTimeout(incoming *http.Request, route Route, bodyFactory func() (io.ReadCloser, error), modelMapping map[string]string, responseMapping mappedResponseContext, synchronousRequest bool, responseHeaderTimeout time.Duration) (*http.Response, bool, error) {
 	if responseHeaderTimeout <= 0 {
 		return s.performPreparedAttempt(incoming, route, bodyFactory, modelMapping, responseMapping, synchronousRequest, responseHeaderTimeout, nil)
 	}

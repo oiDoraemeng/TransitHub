@@ -96,8 +96,11 @@ func TestAnthropicNonStreamPreservesProviderMetadataAndStreaming(t *testing.T) {
 	}
 	const streamStart = `{"type":"message_start","message":{"type":"message","model":"claude","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}`
 	out, err = rewriteMappedJSON([]byte(streamStart), context, true)
-	if err != nil || string(out) != streamStart {
-		t.Fatalf("non-stream normalization affected SSE: %s %v", out, err)
+	if err != nil || gjson.GetBytes(out, "message.stop_reason").Raw != "null" ||
+		gjson.GetBytes(out, "message.usage.input_tokens").Int() != 1 ||
+		!gjson.GetBytes(out, "message.container").Exists() ||
+		!gjson.GetBytes(out, "message.usage.iterations").Exists() {
+		t.Fatalf("stream start omitted Message fields or changed usage: %s %v", out, err)
 	}
 	for _, malformed := range []string{
 		`{"type":"error","error":{"message":"failure"}}`,

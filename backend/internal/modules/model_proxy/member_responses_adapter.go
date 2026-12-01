@@ -31,10 +31,10 @@ func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, rou
 	}
 	chat := incoming.URL.Path == "/v1/chat/completions"
 	if incoming.URL.Path != "/v1/messages" && !chat || !route.ModelMappingEnabled && !strings.HasPrefix(media.Model, "gpt-") {
-		return adaptMediaUpstreamProtocol(incoming, body)
+		return adaptNativeStructuredOutput(incoming, body)
 	}
 	if media.Model != "" && !strings.HasPrefix(routeTargetModel(route, media.Model), "gpt-") {
-		return adaptMediaUpstreamProtocol(incoming, body)
+		return adaptNativeStructuredOutput(incoming, body)
 	}
 	if chat {
 		if facts, ok := incoming.Context().Value(requestCapabilitiesContextKey{}).(requestCapabilities); ok && !facts.present() {

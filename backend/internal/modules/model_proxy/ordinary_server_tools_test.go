@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -139,6 +140,50 @@ func TestOrdinaryServerToolsKeepsInBandErrors(t *testing.T) {
 		}
 		if !responseHealth(response).failed || explicitCapabilityFailure(response) == nil {
 			t.Fatal("inspection erased upstream error evidence")
+		}
+	}
+}
+
+func TestOrdinarySearchRecognizesRecordedPlaintextEnvelopeAcrossDeltas(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, text, token string
+			unavailable       bool
+		}{
+			{"recorded envelope", "Search results for \"example\":\n\n1. **Example**\n   A real source excerpt.\n   Source: https://example.com\n\n", "A real source excerpt.", true},
+			{"native state no citation", "Here is the source: https://example.com", "opaque-original", false},
+			{"ordinary mention of state", "The server returned opaque-original for https://example.com", "opaque-original", false},
+			{"quoted envelope discussion", "An example format:\nSearch results for \"example\":\n\n1. **Example**\n   A real source excerpt.\n   Source: https://example.com\n\n", "A real source excerpt.", false},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				blocks := []any{map[string]any{"type": "server_tool_use", "id": "srv1", "name": "web_search", "input": map[string]any{"query": "example"}}, map[string]any{"type": "web_search_tool_result", "tool_use_id": "srv1", "content": []any{map[string]any{"type": "web_search_result", "title": "Example", "url": "https://example.com", "encrypted_content": tc.token}}}, map[string]any{"type": "text", "text": tc.text}}
+				raw, _ := json.Marshal(map[string]any{"type": "message", "content": blocks, "stop_reason": "end_turn"})
+				kind := "application/json"
+				if stream {
+					var b strings.Builder
+					for index, block := range blocks {
+						value := block.(map[string]any)
+						if index == 2 {
+							value["text"] = ""
+						}
+						e, _ := json.Marshal(map[string]any{"type": "content_block_start", "index": index, "content_block": value})
+						fmt.Fprintf(&b, "event: content_block_start\ndata: %s\n\n", e)
+					}
+					for start := 0; start < len(tc.text); start += 7 {
+						e, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": 2, "delta": map[string]any{"type": "text_delta", "text": tc.text[start:min(start+7, len(tc.text))]}})
+						fmt.Fprintf(&b, "event: content_block_delta\ndata: %s\n\n", e)
+					}
+					b.WriteString("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+					raw = []byte(b.String())
+					kind = "text/event-stream"
+				}
+				response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {kind}}, Body: io.NopCloser(bytes.NewReader(raw))}
+				err := (ordinaryServerTools{names: map[string]bool{"web_search": true}}).check(response)
+				var unavailable *mappedToolUnavailableError
+				if errors.As(err, &unavailable) != tc.unavailable || err != nil && !tc.unavailable {
+					t.Fatalf("unavailable=%v err=%v", tc.unavailable, err)
+				}
+			})
 		}
 	}
 }

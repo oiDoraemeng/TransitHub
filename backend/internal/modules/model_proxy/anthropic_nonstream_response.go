@@ -9,6 +9,7 @@ import (
 
 // The official TS/OpenAPI response contract distinguishes a nullable field from
 // an optional field. Python SDK defaults can hide missing nullable properties.
+// Applies to non-stream responses and embedded message_start.message alike.
 // Restore their presence using null for information the provider did not supply;
 // never invent a service tier, cache breakdown, signature, or container ID.
 // Reference: anthropic-sdk-typescript sdk-v0.112.1 Message/BetaMessage/Usage.
@@ -38,6 +39,41 @@ func completeAnthropicNonStreamMessage(raw []byte, context mappedResponseContext
 			paths = append(paths, "content."+strconv.Itoa(index)+".citations")
 		}
 	}
+	return completeAnthropicNullFields(raw, paths)
+}
+
+// DeltaUsage is not Usage: do not synthesize a full cache breakdown, service
+// tier, or input totals in a final incremental event. Null means unreported;
+// the upstream's cumulative counts are preserved exactly, never summed.
+func completeAnthropicStreamEvent(raw []byte, context mappedResponseContext) ([]byte, error) {
+	var paths []string
+	switch gjson.GetBytes(raw, "type").String() {
+	case "message_delta":
+		if !gjson.GetBytes(raw, "delta").IsObject() || !gjson.GetBytes(raw, "usage").IsObject() {
+			return raw, nil
+		}
+		paths = []string{"delta.container", "delta.stop_details", "usage.cache_creation_input_tokens", "usage.cache_read_input_tokens", "usage.input_tokens", "usage.output_tokens_details", "usage.server_tool_use"}
+		if gjson.GetBytes(raw, "delta.stop_reason").String() != "stop_sequence" {
+			paths = append(paths, "delta.stop_sequence")
+		}
+		if context.AnthropicBetas {
+			paths = append(paths, "context_management", "usage.iterations")
+		}
+	case "content_block_start":
+		if gjson.GetBytes(raw, "content_block.type").String() == "text" {
+			paths = []string{"content_block.citations"}
+		}
+		if gjson.GetBytes(raw, "content_block.type").String() == "thinking" && !gjson.GetBytes(raw, "content_block.signature").Exists() {
+			// Official streaming examples initialize an empty accumulator; the
+			// actual opaque signature still arrives in signature_delta. Never
+			// apply this default to a completed/non-stream thinking block.
+			return sjson.SetBytes(raw, "content_block.signature", "")
+		}
+	}
+	return completeAnthropicNullFields(raw, paths)
+}
+
+func completeAnthropicNullFields(raw []byte, paths []string) ([]byte, error) {
 	for _, path := range paths {
 		if gjson.GetBytes(raw, path).Exists() {
 			continue
