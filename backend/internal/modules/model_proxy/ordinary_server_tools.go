@@ -61,6 +61,10 @@ func inspectOrdinaryServerTools(payload map[string]any) ordinaryServerTools {
 		result.required["code_execution"] = true
 		result.allowIntermediate = true
 	}
+	if (choice == nil || firstString(choice, "type") == "auto") && result.names["web_search"] && explicitlyRequestsWebSearch(payload) {
+		result.required["web_search"] = true
+		result.allowIntermediate = true
+	}
 	return result
 }
 
@@ -263,7 +267,7 @@ func (tools ordinaryServerTools) check(response *http.Response) error {
 		}
 	}
 	for name, required := range tools.required {
-		if name == "code_execution" && tools.allowIntermediate && clientPending {
+		if tools.allowIntermediate && clientPending {
 			continue
 		}
 		if required && !completed[name] {

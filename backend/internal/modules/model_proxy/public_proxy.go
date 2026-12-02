@@ -513,7 +513,11 @@ func (s *Service) proxySmartGroup(w http.ResponseWriter, incoming *http.Request,
 			}
 			attempts++
 			started := time.Now()
-			response, _, err := s.performAttemptWithResponseHeaderTimeout(incoming, *route, replay.Open, route.ModelMapping, responseMapping, !streaming, responseHeaderTimeout)
+			attemptIncoming := incoming
+			if !streaming && nativeGate.ordinary[route.ID] && nativeGate.ordinaryFirst && incoming.URL.Path == "/v1/messages" {
+				attemptIncoming = withNativeNonStreamCompatibility(incoming)
+			}
+			response, _, err := s.performAttemptWithResponseHeaderTimeout(attemptIncoming, *route, replay.Open, route.ModelMapping, responseMapping, !streaming, responseHeaderTimeout)
 			if err == nil && nativeGate.ordinary[route.ID] && incoming.URL.Path == "/v1/messages" && nativeGate.ordinaryFirst {
 				err = ordinaryTools.check(response)
 			}
@@ -907,7 +911,10 @@ func (s *Service) performPreparedAttempt(incoming *http.Request, route Route, bo
 		cleanup()
 		return nil, true, err
 	}
-	protocolRequest, err := adaptMemberUpstreamProtocol(protocolIncoming, protocolBody, route, newMappedToolCodec(route.ID, secret))
+	toolCodec := newMappedToolCodec(route.ID, secret)
+	toolCodec.context = incoming.Context()
+	toolCodec.sourceExcerpt = fetchPublicSearchExcerpt
+	protocolRequest, err := adaptMemberUpstreamProtocol(protocolIncoming, protocolBody, route, toolCodec)
 	if err != nil {
 		cleanup()
 		return nil, true, err
@@ -954,7 +961,7 @@ func (s *Service) performPreparedAttempt(incoming *http.Request, route Route, bo
 		request.Header.Del("Anthropic-Beta")
 		request.Header.Del("Anthropic-Dangerous-Direct-Browser-Access")
 	}
-	if responseMapping.BufferedStream {
+	if responseMapping.BufferedStream || protocolRequest.bufferMessagesStream {
 		request.Header.Set("Accept", "text/event-stream")
 	}
 	request.Header.Set("Authorization", "Bearer "+secret)
@@ -1010,7 +1017,7 @@ func (s *Service) performPreparedAttempt(incoming *http.Request, route Route, bo
 		}
 	}
 	cleanupHandled := false
-	if responseMapping.BufferedStream && response.StatusCode >= 200 && response.StatusCode < 300 && isEventStream(response.Header) {
+	if (responseMapping.BufferedStream || protocolRequest.bufferMessagesStream) && response.StatusCode >= 200 && response.StatusCode < 300 && isEventStream(response.Header) {
 		if needsCleanup && deadlineCleanup == nil {
 			response.Body = newCleanupGateBody(response.Body, func() error { return s.deleteCleanupJobNow(cleanupJob) })
 		} else if deadlineCleanup == nil {
@@ -1034,9 +1041,18 @@ func (s *Service) performPreparedAttempt(incoming *http.Request, route Route, bo
 				onStarted()
 			}
 		}
-		if err := bufferDoraStream(response, strings.Split(protocolRequest.requestURI, "?")[0] == "/v1/responses"); err != nil {
+		var bufferErr error
+		if protocolRequest.bufferMessagesStream {
+			bufferErr = bufferNativeMessagesStream(response)
+		} else {
+			bufferErr = bufferDoraStream(response, strings.Split(protocolRequest.requestURI, "?")[0] == "/v1/responses")
+		}
+		if bufferErr != nil {
 			response.Body.Close()
-			return response, true, err
+			return response, true, bufferErr
+		}
+		if protocolRequest.bufferMessagesStream && responseHealth(response).failed {
+			return response, true, nil
 		}
 	}
 	if !retryable && protocolRequest.responseAdapter != nil {

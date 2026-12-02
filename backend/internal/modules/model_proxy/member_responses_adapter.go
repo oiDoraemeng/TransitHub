@@ -31,10 +31,10 @@ func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, rou
 	}
 	chat := incoming.URL.Path == "/v1/chat/completions"
 	if incoming.URL.Path != "/v1/messages" && !chat || !route.ModelMappingEnabled && !strings.HasPrefix(media.Model, "gpt-") {
-		return adaptNativeStructuredOutput(incoming, body)
+		return adaptNativeMessagesProtocol(incoming, body)
 	}
 	if media.Model != "" && !strings.HasPrefix(routeTargetModel(route, media.Model), "gpt-") {
-		return adaptNativeStructuredOutput(incoming, body)
+		return adaptNativeMessagesProtocol(incoming, body)
 	}
 	if chat {
 		if facts, ok := incoming.Context().Value(requestCapabilitiesContextKey{}).(requestCapabilities); ok && !facts.present() {
@@ -128,6 +128,9 @@ func adaptMemberUpstreamProtocol(incoming *http.Request, body io.ReadCloser, rou
 		if choice, ok := converted["tool_choice"].(map[string]any); ok {
 			toolCodec.requireSearch = firstString(choice, "type") == "web_search" || firstString(choice, "type") == "web_search_preview"
 		}
+		ordinaryTools := inspectOrdinaryServerTools(source)
+		toolCodec.requireSearch = toolCodec.requireSearch || ordinaryTools.required["web_search"]
+		toolCodec.allowIntermediateSearch = ordinaryTools.required["web_search"] && ordinaryTools.allowIntermediate && len(ordinaryTools.clientNames) > 0
 	}
 	if simulateThinking {
 		converted["reasoning"] = map[string]any{"effort": "high", "summary": "auto"}
@@ -428,6 +431,9 @@ func messagesToResponses(source map[string]any) (map[string]any, bool, error) {
 		// left tool_choice at auto. The only declared tool is hosted shell.
 		result["tool_choice"] = "required"
 	}
+	if search && len(tools) == 1 && inspectOrdinaryServerTools(source).required["web_search"] {
+		result["tool_choice"] = map[string]any{"type": "web_search"}
+	}
 	if config, ok := source["output_config"].(map[string]any); ok {
 		if format, ok := config["format"].(map[string]any); ok {
 			if firstString(format, "type") != "json_schema" {
@@ -509,6 +515,9 @@ func offloadResponseToMessagesWithTools(response *http.Response, model string, s
 				annotations = append(annotations, values...)
 			}
 		}
+		if err := toolCodec.prepareSearchExcerpts(output, annotations); err != nil {
+			return err
+		}
 		for index, entry := range output {
 			item, _ := entry.(map[string]any)
 			if item["type"] != "web_search_call" {
@@ -563,8 +572,11 @@ func offloadResponseToMessagesWithTools(response *http.Response, model string, s
 								citation, _ := entry.(map[string]any)
 								result := searchResults[firstString(citation, "url")]
 								if result != nil {
-									// URL citations do not contain verbatim source excerpts.
-									mappedCitations = append(mappedCitations, map[string]any{"type": "web_search_result_location", "url": result["url"], "title": result["title"], "encrypted_index": result["encrypted_content"], "cited_text": ""})
+									mapped, err := toolCodec.searchCitation(result)
+									if err != nil {
+										return err
+									}
+									mappedCitations = append(mappedCitations, mapped)
 								}
 							}
 							if len(mappedCitations) > 0 {
@@ -650,7 +662,7 @@ func offloadResponseToMessagesWithTools(response *http.Response, model string, s
 		return &mappedToolUnavailableError{"mapped provider did not execute the requested server tool"}
 	}
 	if toolCodec != nil {
-		if toolCodec.requireSearch && searchCount == 0 {
+		if toolCodec.requireSearch && searchCount == 0 && !(stop == "tool_use" && toolCodec.allowIntermediateSearch) {
 			return &mappedToolUnavailableError{"mapped provider did not execute the requested web search"}
 		}
 		if toolCodec.maxSearchUses > 0 && int64(searchCount) > toolCodec.maxSearchUses {

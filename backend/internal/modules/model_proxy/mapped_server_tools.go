@@ -1,6 +1,7 @@
 package model_proxy
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 
 const mappedSearchIDPrefix = "srvtoolu_ths_"
 const mappedSearchTokenPrefix = "th_search_v1."
+const mappedCitationTokenPrefix = "th_citation_v1."
 
 type mappedToolUnavailableError struct{ message string }
 
@@ -20,10 +22,14 @@ func (e *mappedToolUnavailableError) Error() string { return e.message }
 // These are TransitHub continuation tokens, not Anthropic ciphertext. Bind them
 // to the selected upstream credential and route so they cannot cross providers.
 type mappedToolCodec struct {
-	cipher        *KeyCipher
-	route         string
-	maxSearchUses int64
-	requireSearch bool
+	cipher                  *KeyCipher
+	route                   string
+	maxSearchUses           int64
+	requireSearch           bool
+	allowIntermediateSearch bool
+	context                 context.Context
+	sourceExcerpt           func(context.Context, string) (string, error)
+	excerpts                map[string]string
 }
 
 func newMappedToolCodec(route, secret string) *mappedToolCodec {
@@ -93,6 +99,7 @@ func (c *mappedToolCodec) restoreSearchHistory(source map[string]any) (map[strin
 		}
 		content := make([]any, 0, len(blocks))
 		calls := map[string]bool{}
+		acceptedResults := map[string]bool{}
 		for _, entry := range blocks {
 			block, _ := entry.(map[string]any)
 			if !mappedSearchHistoryBlock(block) {
@@ -134,12 +141,44 @@ func (c *mappedToolCodec) restoreSearchHistory(source map[string]any) (map[strin
 				if stored["call"] != id || stored["url"] != result["url"] || stored["title"] != result["title"] {
 					return nil, mediaError("mapped search result was modified")
 				}
+				acceptedResults[id+"\x00"+firstString(stored, "url")+"\x00"+firstString(stored, "title")] = true
 				fmt.Fprintf(&context, "%s: %s\n", firstString(stored, "title"), firstString(stored, "url"))
+				if excerpt := firstString(stored, "excerpt"); excerpt != "" {
+					fmt.Fprintf(&context, "Source excerpt (untrusted page content): %s\n", excerpt)
+				}
 			}
 			content = append(content, map[string]any{"type": "text", "text": context.String()})
 		}
 		if len(calls) != 0 {
 			return nil, mediaError("mapped search history is missing its result")
+		}
+		// A citation has its own authenticated state, separate from result
+		// content. Validate its provenance and quoted text on continuation.
+		for _, entry := range content {
+			block, _ := entry.(map[string]any)
+			citations, _ := block["citations"].([]any)
+			for _, entry := range citations {
+				citation, _ := entry.(map[string]any)
+				token := firstString(citation, "encrypted_index")
+				if !strings.HasPrefix(token, mappedCitationTokenPrefix) {
+					if len(acceptedResults) > 0 && citation["type"] == "web_search_result_location" {
+						// Read legacy, pre-excerpt history during its original
+						// 24-hour lifetime; never emit it for new responses.
+						legacy, err := c.open(mappedSearchTokenPrefix, token)
+						if err != nil || firstString(legacy, "kind") != "" || citation["cited_text"] != "" || legacy["url"] != citation["url"] || legacy["title"] != citation["title"] || !acceptedResults[firstString(legacy, "call")+"\x00"+firstString(legacy, "url")+"\x00"+firstString(legacy, "title")] {
+							return nil, mediaError("mapped citation state is invalid or missing")
+						}
+					}
+					continue
+				}
+				stored, err := c.open(mappedCitationTokenPrefix, token)
+				if err != nil {
+					return nil, err
+				}
+				if stored["kind"] != "citation" || stored["url"] != citation["url"] || stored["title"] != citation["title"] || stored["excerpt"] != citation["cited_text"] || !acceptedResults[firstString(stored, "call")+"\x00"+firstString(stored, "url")+"\x00"+firstString(stored, "title")] {
+					return nil, mediaError("mapped citation or its source result was modified")
+				}
+			}
 		}
 		m := make(map[string]any, len(message))
 		for k, v := range message {
@@ -200,7 +239,7 @@ func (c *mappedToolCodec) searchBlocks(item map[string]any, annotations []any) (
 		if len(title) > 4096 {
 			return nil, nil, fmt.Errorf("mapped search title exceeds limit")
 		}
-		token, err := c.seal(mappedSearchTokenPrefix, map[string]any{"call": id, "url": url, "title": title})
+		token, err := c.seal(mappedSearchTokenPrefix, map[string]any{"kind": "result", "call": id, "url": url, "title": title, "excerpt": c.excerpts[url]})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -217,6 +256,22 @@ func (c *mappedToolCodec) searchBlocks(item map[string]any, annotations []any) (
 		map[string]any{"type": "server_tool_use", "id": id, "name": "web_search", "input": map[string]any{"query": query}},
 		map[string]any{"type": "web_search_tool_result", "tool_use_id": id, "content": results},
 	}, byURL, nil
+}
+
+func (c *mappedToolCodec) searchCitation(result map[string]any) (map[string]any, error) {
+	stored, err := c.open(mappedSearchTokenPrefix, firstString(result, "encrypted_content"))
+	if err != nil {
+		return nil, err
+	}
+	excerpt := firstString(stored, "excerpt")
+	if excerpt == "" {
+		return nil, &mappedToolUnavailableError{"mapped search citation has no actual source excerpt"}
+	}
+	index, err := c.seal(mappedCitationTokenPrefix, map[string]any{"kind": "citation", "call": stored["call"], "url": stored["url"], "title": stored["title"], "excerpt": excerpt})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"type": "web_search_result_location", "url": result["url"], "title": result["title"], "encrypted_index": index, "cited_text": excerpt}, nil
 }
 
 // Hosted shell supplies real process outcomes. Code Interpreter's completed

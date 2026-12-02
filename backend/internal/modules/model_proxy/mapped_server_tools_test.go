@@ -21,7 +21,7 @@ func TestMappedMissingToolFallsBackWithoutSameMemberRetry(t *testing.T) {
 	}
 }
 
-const mappedSearchFixture = `{"id":"resp_search","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","queries":["real query"],"sources":[{"type":"url","url":"https://example.org/doc"}]}},{"type":"message","content":[{"type":"output_text","text":"Documented answer.","annotations":[{"type":"url_citation","url":"https://example.org/doc","title":"Actual title","start_index":0,"end_index":10}]}]}],"usage":{"input_tokens":100,"output_tokens":6,"input_tokens_details":{"cached_tokens":30}}}`
+const mappedSearchFixture = `{"id":"resp_search","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","queries":["real query"],"sources":[{"type":"url","url":"https://example.org/doc","snippet":"Actual source excerpt from the document."}]}},{"type":"message","content":[{"type":"output_text","text":"Documented answer.","annotations":[{"type":"url_citation","url":"https://example.org/doc","title":"Actual title","start_index":0,"end_index":10}]}]}],"usage":{"input_tokens":100,"output_tokens":6,"input_tokens_details":{"cached_tokens":30}}}`
 
 func mappedFixtureResponse(body string) *http.Response {
 	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
@@ -52,8 +52,8 @@ func TestMappedSearchStandardBlocksAndAuthenticatedContinuation(t *testing.T) {
 	}
 	text := blocks[2].(map[string]any)
 	citation := text["citations"].([]any)[0].(map[string]any)
-	if citation["encrypted_index"] != item["encrypted_content"] || citation["cited_text"] != "" {
-		t.Fatal("lost source identity or invented quotation")
+	if citation["encrypted_index"] == item["encrypted_content"] || citation["cited_text"] != "Actual source excerpt from the document." {
+		t.Fatal("citation did not preserve actual excerpt and separate index state")
 	}
 	source := map[string]any{"model": "gpt-6-luna", "messages": []any{map[string]any{"role": "assistant", "content": blocks}, map[string]any{"role": "user", "content": "Continue from those results"}}}
 	facts := inspectRequestCapabilities(source)
@@ -69,7 +69,7 @@ func TestMappedSearchStandardBlocksAndAuthenticatedContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(converted)
-	if !strings.Contains(string(raw), "https://example.org/doc") || strings.Contains(string(raw), "encrypted_content") {
+	if !strings.Contains(string(raw), "https://example.org/doc") || !strings.Contains(string(raw), "Actual source excerpt from the document.") || strings.Contains(string(raw), "encrypted_content") || strings.Contains(string(raw), mappedCitationTokenPrefix) {
 		t.Fatalf("bad visible continuation: %s", raw)
 	}
 	if _, err := newMappedToolCodec("route-two", "secret-one").restoreSearchHistory(source); err == nil {

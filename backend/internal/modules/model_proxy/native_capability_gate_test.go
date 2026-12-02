@@ -180,7 +180,7 @@ func TestCapabilityOnlyEnterpriseFallbackSmartGroup(t *testing.T) {
 				}
 				io.WriteString(w, `{"id":"resp_shell","model":"gpt-6-luna","status":"completed","output":[{"type":"shell_call","call_id":"call1","action":{"commands":["python -c 'print(7*9)'"],"timeout_ms":1000}},{"type":"shell_call_output","call_id":"call1","output":[{"stdout":"63\n","stderr":"","outcome":{"type":"exit","exit_code":0}}]},{"type":"message","content":[{"type":"output_text","text":"63"}]}],"usage":{"input_tokens":10,"output_tokens":10}}`)
 			case "search-mapping-success":
-				io.WriteString(w, `{"id":"resp_search","model":"gpt-6-luna","status":"completed","output":[{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search","query":"example","sources":[{"type":"url","url":"https://example.com","title":"Example"}]}},{"type":"message","content":[{"type":"output_text","text":"Found Example","annotations":[{"type":"url_citation","url":"https://example.com","title":"Example","start_index":6,"end_index":13}]}]}],"usage":{"input_tokens":10,"output_tokens":10}}`)
+				io.WriteString(w, `{"id":"resp_search","model":"gpt-6-luna","status":"completed","output":[{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search","query":"example","sources":[{"type":"url","url":"https://example.com","title":"Example","snippet":"Example source text."}]}},{"type":"message","content":[{"type":"output_text","text":"Found Example","annotations":[{"type":"url_citation","url":"https://example.com","title":"Example","start_index":6,"end_index":13}]}]}],"usage":{"input_tokens":10,"output_tokens":10}}`)
 			}
 			return
 		}
