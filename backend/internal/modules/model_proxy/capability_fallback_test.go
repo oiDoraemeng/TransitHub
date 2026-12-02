@@ -340,7 +340,20 @@ func TestCapabilityFallbackSmartGroupRoutesWithoutEnterpriseUntilNeeded(t *testi
 		if r.URL.Path == "/v1/chat/completions" {
 			io.WriteString(w, `{"id":"chat","object":"chat.completion","model":"gpt-6-luna","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`)
 		} else {
-			io.WriteString(w, `{"id":"native","type":"message","model":"model","role":"assistant","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}`)
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			text := "OK"
+			if inspectRequestCapabilities(payload).JSONSchema {
+				// Keep this routing fixture valid under native Schema validation.
+				text = `{"answer":323}`
+			}
+			encoded, err := json.Marshal(map[string]any{"id": "native", "type": "message", "model": "model", "role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}, "stop_reason": "end_turn", "usage": map[string]any{"input_tokens": 2, "output_tokens": 1}})
+			if err != nil {
+				t.Error(err)
+			}
+			w.Write(encoded)
 		}
 	}))
 	defer server.Close()
